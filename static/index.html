@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Zero-PC Hub</title>
+<style>
+  :root {
+    --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+    --primary: #2563eb; --primary-dark: #1d4ed8; --border: #e2e8f0;
+    --ok: #059669; --warn: #d97706; --err: #dc2626;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+  }
+  header {
+    background: linear-gradient(135deg, #1e3a8a, #2563eb);
+    color: white; padding: 12px 14px; padding-top: max(12px, env(safe-area-inset-top));
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo { font-size: 24px; }
+  .brand h1 { font-size: 17px; margin: 0; line-height: 1.2; }
+  .badge { font-size: 11px; opacity: .9; display: flex; align-items: center; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; display: inline-block; }
+  .dot.online { background: #34d399; }
+  .dot.offline { background: #f87171; }
+  .icon-btn {
+    background: rgba(255,255,255,.15); border: 0; color: white; font-size: 18px;
+    width: 40px; height: 40px; border-radius: 12px; cursor: pointer; flex: none;
+  }
+  .icon-btn:active { background: rgba(255,255,255,.3); }
+  nav.tabs { display: flex; background: var(--card); border-bottom: 1px solid var(--border); }
+  nav.tabs button {
+    flex: 1; border: 0; background: none; padding: 12px 4px; font-size: 14px; font-weight: 600;
+    color: var(--muted); cursor: pointer; border-bottom: 3px solid transparent;
+  }
+  nav.tabs button.active { color: var(--primary); border-bottom-color: var(--primary); }
+  main { flex: 1; min-height: 0; position: relative; }
+  .panel { display: none; height: 100%; min-height: 0; flex-direction: column; padding: 12px; gap: 10px; }
+  .panel.active { display: flex; }
+  .scroll { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+
+  /* Chat */
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row.tiny { font-size: 12px; color: var(--muted); justify-content: space-between; }
+  select, input[type=text], input[type=password], input[type=number], textarea {
+    font: inherit; border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px;
+    background: white; color: var(--text); width: 100%; outline: none;
+  }
+  select:focus, input:focus, textarea:focus { border-color: var(--primary); }
+  #modelSelect { flex: 1; min-width: 0; font-size: 13px; }
+  .check { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 2px; }
+  .msg { max-width: 92%; padding: 10px 12px; border-radius: 14px; font-size: 14.5px; line-height: 1.45; word-wrap: break-word; white-space: normal; }
+  .msg.user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 4px; }
+  .msg.assistant { align-self: flex-start; background: white; border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+  .msg.error { align-self: center; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 13px; }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .msg.user .meta { color: rgba(255,255,255,.75); }
+  .msg pre { background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; }
+  .msg code { background: rgba(100,116,139,.15); padding: 1px 4px; border-radius: 4px; font-size: 90%; }
+  .msg pre code { background: none; padding: 0; }
+  .msg details { margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .msg details pre { white-space: pre-wrap; background: #f8fafc; color: #475569; border: 1px solid var(--border); }
+  .composer { display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea { resize: none; max-height: 120px; min-height: 42px; }
+  .btn {
+    border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 600; font-size: 14px;
+    cursor: pointer; background: var(--primary); color: white;
+  }
+  .btn:active { background: var(--primary-dark); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.secondary { background: #e2e8f0; color: var(--text); }
+  .btn.small { padding: 7px 10px; font-size: 12.5px; }
+  .link-btn { background: none; border: 0; color: var(--primary); font-size: 12px; cursor: pointer; padding: 0; }
+  .typing { color: var(--muted); font-size: 13px; padding: 4px 2px; }
+
+  /* Build cards */
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .card h3 { margin: 0; font-size: 15px; }
+  .card .desc { font-size: 12.5px; color: var(--muted); }
+  .status-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+  .st-success { background: #d1fae5; color: #065f46; }
+  .st-failure { background: #fee2e2; color: #991b1b; }
+  .st-progress { background: #fef3c7; color: #92400e; }
+  .st-none { background: #e2e8f0; color: #475569; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  a { color: var(--primary); }
+
+  /* Website builder */
+  #sitePrompt { min-height: 70px; resize: vertical; }
+  #siteHtml { min-height: 180px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  iframe { width: 100%; height: 100%; border: 1px solid var(--border); border-radius: 10px; background: white; }
+  .preview-wrap { flex: 1; min-height: 180px; display: none; }
+  .preview-wrap.show { display: block; }
+
+  /* Modal */
+  .modal { position: fixed; inset: 0; background: rgba(15,23,42,.55); display: flex; align-items: flex-end; justify-content: center; z-index: 50; }
+  .modal.hidden { display: none; }
+  .modal-card { background: white; width: 100%; max-width: 520px; max-height: 88dvh; overflow-y: auto; border-radius: 18px 18px 0 0; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+  .modal-card h2 { margin: 0; font-size: 17px; }
+  .field label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #334155; }
+  .pill.ok { background: #d1fae5; color: #065f46; }
+  .pill.bad { background: #fee2e2; color: #991b1b; }
+
+  /* Toast */
+  .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(18px + env(safe-area-inset-bottom)); background: #0f172a; color: white; padding: 10px 16px; border-radius: 12px; font-size: 13px; max-width: 90%; z-index: 100; box-shadow: 0 8px 30px rgba(0,0,0,.25); }
+  .toast.hidden { display: none; }
+  .toast.err { background: #b91c1c; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">⚡</span>
+    <div>
+      <h1>Zero-PC Hub</h1>
+      <div class="badge"><span id="connDot" class="dot"></span><span id="connText">connecting…</span></div>
+    </div>
+  </div>
+  <button class="icon-btn" id="settingsBtn" title="Settings">⚙️</button>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="chat">💬 Chat</button>
+  <button class="tab" data-tab="build">🔨 Build</button>
+  <button class="tab" data-tab="site">🌐 Website</button>
+</nav>
+
+<main>
+  <!-- CHAT -->
+  <section id="tab-chat" class="panel active">
+    <div class="row">
+      <select id="modelSelect" title="Model"></select>
+      <label class="check"><input type="checkbox" id="showAllModels"> all</label>
+    </div>
+    <div id="chatMessages" class="messages"></div>
+    <form id="chatForm" class="composer">
+      <textarea id="chatInput" rows="1" placeholder="Message…"></textarea>
+      <button type="submit" class="btn" id="sendBtn">Send</button>
+    </form>
+    <div class="row tiny">
+      <button class="link-btn" id="clearChat">Clear chat</button>
+      <span id="chatInfo"></span>
+    </div>
+  </section>
+
+  <!-- BUILD -->
+  <section id="tab-build" class="panel">
+    <div class="scroll" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card">
+        <h3>📱 Android APK — target-android-app</h3>
+        <div class="desc">Builds your PoojaMic app on GitHub Actions and publishes <code>app-debug.apk</code> to the <code>latest-dev</code> release.</div>
+        <div id="appRunStatus">Loading…</div>
+        <div class="actions">
+          <button class="btn" id="buildApkBtn">Build APK</button>
+          <a id="downloadApkLink" class="btn secondary" style="text-decoration:none;display:none" target="_blank" rel="noopener">Download APK</a>
+          <a id="appRunLink" class="link-btn" target="_blank" rel="noopener" style="display:none">View run</a>
+        </div>
+        <div id="releaseInfo" class="hint"></div>
+      </div>
+
+      <div class="card">
+        <h3>🌐 Website — web-dashboard</h3>
+        <div class="desc">Deploys your website to the VM (<code>/site/</code>).</div>
+        <div id="webRunStatus">Loading…</div>
+        <div class="actions">
+          <button class="btn" id="deployWebBtn">Deploy Website</button>
+          <a href="/site/" target="_blank" rel="noopener" class="btn secondary" style="text-decoration:none">Open Live Site</a>
+          <a id="webRunLink" class="link-btn" target="_blank" rel="noopener" style="display:none">View run</a>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="btn secondary small" id="refreshStatusBtn">↻ Refresh Status</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- WEBSITE BUILDER -->
+  <section id="tab-site" class="panel">
+    <div class="scroll" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card">
+        <h3>✨ Build a website with AI</h3>
+        <div class="desc">Model: <span id="siteModelName"></span> (change it in the Chat tab)</div>
+        <textarea id="sitePrompt" placeholder="Describe the website you want… e.g. 'A dark-themed portfolio for a photographer with a gallery grid and contact section'"></textarea>
+        <div class="actions">
+          <button class="btn" id="generateSiteBtn">Generate</button>
+          <button class="btn secondary" id="loadCurrentSiteBtn">Load current site</button>
+        </div>
+      </div>
+
+      <div class="card" style="flex:1;min-height:0;">
+        <div class="row" style="justify-content:space-between;">
+          <h3 style="margin:0;">Preview / HTML</h3>
+          <div class="row">
+            <button class="btn secondary small" id="toggleEditBtn">Edit HTML</button>
+          </div>
+        </div>
+        <div id="previewWrap" class="preview-wrap show" style="min-height:220px;">
+          <iframe id="sitePreview" sandbox="allow-scripts allow-forms allow-popups"></iframe>
+        </div>
+        <textarea id="siteHtml" style="display:none;" placeholder="Generated HTML will appear here…"></textarea>
+        <div class="actions">
+          <button class="btn" id="deploySiteBtn" disabled>Deploy Live</button>
+          <a href="/site/" target="_blank" rel="noopener" class="btn secondary" style="text-decoration:none">Open /site/</a>
+        </div>
+        <div id="siteMsg" class="hint"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- SETTINGS MODAL -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>⚙️ Settings</h2>
+    <div class="field">
+      <label>Server status</label>
+      <div class="row" style="flex-wrap:wrap;gap:6px;">
+        <span class="pill" id="pillNvidia">NVIDIA key: ?</span>
+        <span class="pill" id="pillGithub">GitHub token: ?</span>
+        <span class="pill" id="pillRepos">Repos: ?</span>
+      </div>
+    </div>
+    <div class="field">
+      <label for="cfgGithubToken">GitHub Personal Access Token (PAT)</label>
+      <input type="password" id="cfgGithubToken" autocomplete="off" placeholder="github_pat_… (leave empty to keep current)">
+      <div class="hint">Fine-grained PAT scoped to <b>target-android-app</b> and <b>web-dashboard</b> with <b>Actions: Read and write</b> and <b>Contents: Read and write</b>. Used by the Build buttons and the website deploy.</div>
+    </div>
+    <div class="field">
+      <label for="cfgNvidiaKey">NVIDIA Build API key</label>
+      <input type="password" id="cfgNvidiaKey" autocomplete="off" placeholder="nvapi-… (leave empty to keep current)">
+      <div class="hint">Used for all model chat requests. Stored only on your VM in a <code>chmod 600</code> .env file.</div>
+    </div>
+    <div class="field">
+      <label for="cfgDefaultModel">Default model</label>
+      <input type="text" id="cfgDefaultModel" placeholder="qwen/qwen4-35b-a3b">
+    </div>
+    <div class="actions">
+      <button class="btn" id="saveConfigBtn">Save</button>
+      <button class="btn secondary" id="closeModalBtn">Close</button>
+    </div>
+    <div class="hint" id="cfgResult"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(function () {
+  "use strict";
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+  const state = {
+    models: { chat: [], all: [], default: "" },
+    messages: [],
+    model: localStorage.getItem("zpc_model") || "",
+    config: null,
+    sending: false,
+    statusTimer: null,
+  };
+
+  // ---------- utils ----------
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function renderMarkdown(text) {
+    let t = escapeHtml(text || "");
+    t = t.replace(/```[\w-]*\n?([\s\S]*?)```/g, (m, code) => "<pre><code>" + code + "</code></pre>");
+    t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    t = t.replace(/\n/g, "<br>");
+    return t;
+  }
+  function toast(msg, isErr) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.className = "toast" + (isErr ? " err" : "");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.add("hidden"), 3500);
+  }
+  async function api(path, opts) {
+    opts = opts || {};
+    const init = { method: opts.method || "GET", headers: Object.assign({ "Content-Type": "application/json" }, opts.headers || {}) };
+    if (opts.body !== undefined) init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+    const res = await fetch(path, init);
+    const text = await res.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { detail: text }; }
+    if (!res.ok) {
+      let d = data && data.detail !== undefined ? data.detail : data;
+      if (typeof d !== "string") d = JSON.stringify(d);
+      throw new Error(d || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  // ---------- tabs ----------
+  $$(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$(".tab").forEach((b) => b.classList.remove("active"));
+      $$(".panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $("#tab-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "build") refreshStatus();
+    });
+  });
+
+  // ---------- health ----------
+  async function checkHealth() {
+    try {
+      const h = await api("/health");
+      $("#connDot").className = "dot online";
+      $("#connText").textContent = "online · " + (h.ip || "VM");
+    } catch (e) {
+      $("#connDot").className = "dot offline";
+      $("#connText").textContent = "offline";
+    }
+  }
+
+  // ---------- config ----------
+  async function loadConfig() {
+    try {
+      const c = await api("/api/config");
+      state.config = c;
+      $("#pillNvidia").textContent = "NVIDIA key: " + (c.has_nvidia_key ? "configured" : "missing");
+      $("#pillNvidia").className = "pill " + (c.has_nvidia_key ? "ok" : "bad");
+      $("#pillGithub").textContent = "GitHub token: " + (c.has_github_token ? "configured" : "missing");
+      $("#pillGithub").className = "pill " + (c.has_github_token ? "ok" : "bad");
+      $("#pillRepos").textContent = "Repos: " + c.repo_app + ", " + c.repo_web;
+      $("#cfgDefaultModel").value = c.default_model || "";
+    } catch (e) { /* ignore */ }
+  }
+  $("#settingsBtn").addEventListener("click", () => {
+    $("#cfgResult").textContent = "";
+    loadConfig();
+    $("#modal").classList.remove("hidden");
+  });
+  $("#closeModalBtn").addEventListener("click", () => $("#modal").classList.add("hidden"));
+  $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") $("#modal").classList.add("hidden"); });
+  $("#saveConfigBtn").addEventListener("click", async () => {
+    const body = {};
+    const gt = $("#cfgGithubToken").value.trim();
+    const nk = $("#cfgNvidiaKey").value.trim();
+    const dm = $("#cfgDefaultModel").value.trim();
+    if (gt) body.github_token = gt;
+    if (nk) body.nvidia_api_key = nk;
+    if (dm) body.default_model = dm;
+    if (!Object.keys(body).length) { $("#cfgResult").textContent = "Nothing to save."; return; }
+    $("#saveConfigBtn").disabled = true;
+    try {
+      const r = await api("/api/config", { method: "POST", body });
+      let msg = "Saved.";
+      if (r.github_login) msg += " GitHub login: " + r.github_login + ".";
+      if (r.github_warning) msg += " ⚠ " + r.github_warning;
+      $("#cfgResult").textContent = msg;
+      $("#cfgGithubToken").value = "";
+      $("#cfgNvidiaKey").value = "";
+      await loadConfig();
+      await loadModels(true);
+      toast("Settings saved");
+    } catch (e) {
+      $("#cfgResult").textContent = "Error: " + e.message;
+    } finally {
+      $("#saveConfigBtn").disabled = false;
+    }
+  });
+
+  // ---------- models ----------
+  function fillModelSelect() {
+    const sel = $("#modelSelect");
+    const showAll = $("#showAllModels").checked;
+    const list = showAll ? state.models.all : state.models.chat;
+    sel.innerHTML = "";
+    list.forEach((id) => {
+      const o = document.createElement("option");
+      o.value = id; o.textContent = id;
+      sel.appendChild(o);
+    });
+    if (state.model && list.indexOf(state.model) === -1) state.model = "";
+    if (!state.model) state.model = state.models.default || list[0] || "";
+    sel.value = state.model;
+    updateModelLabels();
+  }
+  function updateModelLabels() {
+    $("#siteModelName").textContent = state.model || "(none)";
+    localStorage.setItem("zpc_model", state.model || "");
+  }
+  async function loadModels(force) {
+    try {
+      const m = await api("/api/models" + (force ? "?force=true" : ""));
+      state.models = m;
+      fillModelSelect();
+      if (!m.all.length) $("#chatInfo").textContent = "No models returned — check NVIDIA key in Settings";
+    } catch (e) {
+      $("#chatInfo").textContent = "Models error: " + e.message;
+    }
+  }
+  $("#modelSelect").addEventListener("change", (e) => {
+    state.model = e.target.value;
+    updateModelLabels();
+  });
+  $("#showAllModels").addEventListener("change", fillModelSelect);
+
+  // ---------- chat ----------
+  function saveMessages() {
+    try { localStorage.setItem("zpc_messages", JSON.stringify(state.messages.slice(-40))); } catch (e) {}
+  }
+  function renderMessages() {
+    const box = $("#chatMessages");
+    box.innerHTML = "";
+    if (!state.messages.length) {
+      box.innerHTML = '<div class="msg assistant">👋 Hi! Pick a model above and start chatting — or use the <b>Build</b> / <b>Website</b> tabs to build from your phone.</div>';
+    }
+    state.messages.forEach((m) => box.appendChild(messageEl(m)));
+    box.scrollTop = box.scrollHeight;
+  }
+  function messageEl(m) {
+    const div = document.createElement("div");
+    div.className = "msg " + m.role + (m.error ? " error" : "");
+    let html = "";
+    if (m.reasoning && m.role === "assistant") {
+      html += "<details><summary>💭 Reasoning</summary><pre>" + escapeHtml(m.reasoning) + "</pre></details>";
+    }
+    if (m.content) {
+      html = renderMarkdown(m.content) + html;
+    } else if (m.role === "assistant") {
+      html += '<div class="meta">(No final answer' + (m.finish_reason ? " — finish: " + escapeHtml(m.finish_reason) : "") + ')</div>';
+    }
+    if (m.model && m.role === "assistant") html += '<div class="meta">' + escapeHtml(m.model) + "</div>";
+    div.innerHTML = html;
+    return div;
+  }
+  function appendMessage(m) {
+    state.messages.push(m);
+    saveMessages();
+    const box = $("#chatMessages");
+    if (state.messages.length === 1) box.innerHTML = "";
+    box.appendChild(messageEl(m));
+    box.scrollTop = box.scrollHeight;
+  }
+  function autoResize(el) {
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 120) + "px";
+  }
+  $("#chatInput").addEventListener("input", (e) => autoResize(e.target));
+  $("#chatInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#chatForm").requestSubmit(); }
+  });
+  $("#clearChat").addEventListener("click", () => {
+    state.messages = [];
+    saveMessages();
+    renderMessages();
+  });
+  $("#chatForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.sending) return;
+    const input = $("#chatInput");
+    const text = input.value.trim();
+    if (!text) return;
+    if (!state.model) { toast("No model selected", true); return; }
+    input.value = "";
+    autoResize(input);
+    appendMessage({ role: "user", content: text });
+    state.sending = true;
+    $("#sendBtn").disabled = true;
+    const box = $("#chatMessages");
+    const wait = document.createElement("div");
+    wait.className = "typing";
+    wait.textContent = "Thinking… (" + state.model + ")";
+    box.appendChild(wait);
+    box.scrollTop = box.scrollHeight;
+    try {
+      const history = state.messages.filter((m) => !m.error && m.content).map((m) => ({ role: m.role, content: m.content }));
+      const r = await api("/api/chat", {
+        method: "POST",
+        body: { model: state.model, messages: history, temperature: 0.7, max_tokens: 2048 },
+      });
+      wait.remove();
+      appendMessage({ role: "assistant", content: r.content || "", reasoning: r.reasoning || "", finish_reason: r.finish_reason, model: r.model });
+      if (!r.content && r.reasoning) {
+        appendMessage({ role: "assistant", content: "", error: true, finish_reason: r.finish_reason });
+      }
+    } catch (err) {
+      wait.remove();
+      appendMessage({ role: "assistant", content: "⚠️ " + err.message, error: true });
+    } finally {
+      state.sending = false;
+      $("#sendBtn").disabled = false;
+    }
+  });
+
+  // ---------- build tab ----------
+  function statusClass(run) {
+    if (!run) return "st-none";
+    if (run.status === "completed") return run.conclusion === "success" ? "st-success" : "st-failure";
+    if (run.status === "in_progress" || run.status === "queued") return "st-progress";
+    return "st-none";
+  }
+  function statusText(run) {
+    if (!run) return "No runs yet";
+    if (run.error) return "Error: " + run.error;
+    return run.status + (run.conclusion ? " · " + run.conclusion : "") +
+      (run.updated_at ? " · " + new Date(run.updated_at).toLocaleString() : "");
+  }
+  function renderRun(prefix, run) {
+    const box = $("#" + prefix + "Status");
+    box.innerHTML = '<span class="status-badge ' + statusClass(run) + '">' + escapeHtml(statusText(run)) + "</span>";
+    const link = $("#" + prefix + "Link");
+    if (run && run.html_url) { link.href = run.html_url; link.style.display = "inline"; } else { link.style.display = "none"; }
+  }
+  async function refreshStatus() {
+    try {
+      const s = await api("/api/github/status");
+      renderRun("appRun", s.app);
+      renderRun("webRun", s.web);
+      const rel = s.release;
+      const apkLink = $("#downloadApkLink");
+      const relInfo = $("#releaseInfo");
+      if (rel && !rel.error && rel.assets && rel.assets.length) {
+        const apk = rel.assets.find((a) => a.name.endsWith(".apk")) || rel.assets[0];
+        apkLink.href = apk.download_url;
+        apkLink.textContent = "Download " + apk.name + " (" + (apk.size / 1048576).toFixed(1) + " MB)";
+        apkLink.style.display = "inline-block";
+        relInfo.innerHTML = 'Release <a href="' + rel.html_url + '" target="_blank" rel="noopener">' + rel.tag_name + "</a> · published " + (rel.published_at ? new Date(rel.published_at).toLocaleString() : "?");
+      } else {
+        apkLink.style.display = "none";
+        relInfo.textContent = rel && rel.error ? "Release error: " + rel.error : "No release asset yet — run Build APK.";
+      }
+      const active = [s.app, s.web].some((r) => r && (r.status === "queued" || r.status === "in_progress"));
+      if (active && !state.statusTimer) {
+        state.statusTimer = setInterval(refreshStatus, 5000);
+      } else if (!active && state.statusTimer) {
+        clearInterval(state.statusTimer);
+        state.statusTimer = null;
+      }
+    } catch (e) {
+      $("#appRunStatus").innerHTML = '<span class="status-badge st-failure">Status error: ' + escapeHtml(e.message) + "</span>";
+    }
+  }
+  $("#refreshStatusBtn").addEventListener("click", refreshStatus);
+  $("#buildApkBtn").addEventListener("click", async () => {
+    const btn = $("#buildApkBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/github/build-apk", { method: "POST" });
+      toast("APK build triggered 🚀");
+      setTimeout(refreshStatus, 1500);
+    } catch (e) {
+      toast(e.message, true);
+    } finally { btn.disabled = false; }
+  });
+  $("#deployWebBtn").addEventListener("click", async () => {
+    const btn = $("#deployWebBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/github/deploy-web", { method: "POST" });
+      toast("Website deploy triggered 🚀");
+      setTimeout(refreshStatus, 1500);
+    } catch (e) {
+      toast(e.message, true);
+    } finally { btn.disabled = false; }
+  });
+
+  // ---------- website builder ----------
+  function setPreview(html) {
+    $("#siteHtml").value = html || "";
+    $("#sitePreview").srcdoc = html || "";
+    $("#deploySiteBtn").disabled = !(html && html.trim());
+  }
+  $("#toggleEditBtn").addEventListener("click", () => {
+    const ta = $("#siteHtml");
+    const pv = $("#previewWrap");
+    const showingEdit = ta.style.display !== "none";
+    if (showingEdit) {
+      // switching from edit -> preview
+      pv.classList.add("show");
+      ta.style.display = "none";
+      $("#sitePreview").srcdoc = ta.value;
+      $("#toggleEditBtn").textContent = "Edit HTML";
+    } else {
+      pv.classList.remove("show");
+      ta.style.display = "block";
+      $("#toggleEditBtn").textContent = "Show Preview";
+    }
+  });
+  $("#siteHtml").addEventListener("input", () => {
+    $("#deploySiteBtn").disabled = !$("#siteHtml").value.trim();
+  });
+  $("#generateSiteBtn").addEventListener("click", async () => {
+    const prompt = $("#sitePrompt").value.trim();
+    if (!prompt) { toast("Describe the website first", true); return; }
+    if (!state.model) { toast("No model selected", true); return; }
+    const btn = $("#generateSiteBtn");
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = "Generating…";
+    $("#siteMsg").textContent = "Asking " + state.model + " to design your site… (can take up to ~1 min)";
+    try {
+      const r = await api("/api/website/generate", {
+        method: "POST",
+        body: { prompt, model: state.model, max_tokens: 4096 },
+      });
+      setPreview(r.html);
+      $("#sitePreview").srcdoc = r.html;
+      $("#previewWrap").classList.add("show");
+      $("#siteHtml").style.display = "none";
+      $("#toggleEditBtn").textContent = "Edit HTML";
+      $("#siteMsg").textContent = "Generated " + (r.html.length || 0) + " chars with " + (r.model || state.model) + ". Preview below — deploy when ready.";
+    } catch (e) {
+      $("#siteMsg").textContent = "Error: " + e.message;
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+  $("#loadCurrentSiteBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/website/current");
+      if (!r.html) { toast("No current site found", true); return; }
+      setPreview(r.html);
+      $("#sitePreview").srcdoc = r.html;
+      $("#previewWrap").classList.add("show");
+      $("#siteHtml").style.display = "none";
+      $("#toggleEditBtn").textContent = "Edit HTML";
+      $("#siteMsg").textContent = "Loaded current /site/index.html (" + r.html.length + " chars)";
+    } catch (e) { toast(e.message, true); }
+  });
+  $("#deploySiteBtn").addEventListener("click", async () => {
+    const html = $("#siteHtml").value;
+    if (!html.trim()) { toast("No HTML to deploy", true); return; }
+    const btn = $("#deploySiteBtn");
+    btn.disabled = true;
+    btn.textContent = "Deploying…";
+    try {
+      const r = await api("/api/website/deploy", { method: "POST", body: { html } });
+      if (r.github && r.github.ok === false) {
+        $("#siteMsg").textContent = "⚠ Live on VM at /site/ but GitHub save failed: " + r.github.error;
+        toast("Live on VM, GitHub save failed", true);
+      } else {
+        $("#siteMsg").textContent = "✅ Deployed live at /site/ and committed to GitHub.";
+        toast("Website deployed 🎉");
+      }
+    } catch (e) {
+      $("#siteMsg").textContent = "Error: " + e.message;
+      toast(e.message, true);
+    } finally {
+      btn.textContent = "Deploy Live";
+      btn.disabled = false;
+    }
+  });
+
+  // ---------- init ----------
+  try { state.messages = JSON.parse(localStorage.getItem("zpc_messages") || "[]") || []; } catch (e) { state.messages = []; }
+  renderMessages();
+  checkHealth();
+  loadConfig();
+  loadModels(false);
+  setInterval(checkHealth, 30000);
+  updateModelLabels();
+})();
+</script>
+</body>
+</html>
