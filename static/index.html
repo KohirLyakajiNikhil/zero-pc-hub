@@ -171,6 +171,18 @@
       </div>
 
       <div class="card">
+        <h3>✨ Zero-PC Controller — zero-pc-app</h3>
+        <div class="desc">The native Android companion app for this hub: NVIDIA chat, APK builds, website studio and settings — all from your phone. Rebuilds publish <code>app-debug.apk</code> to its <code>latest-dev</code> release.</div>
+        <div id="ctrlRunStatus">Loading…</div>
+        <div class="actions">
+          <button class="btn" id="ctrlBuildBtn">Rebuild App</button>
+          <a id="downloadCtrlLink" class="btn secondary" style="text-decoration:none;display:none" target="_blank" rel="noopener">Download APK</a>
+          <a id="ctrlRunLink" class="link-btn" target="_blank" rel="noopener" style="display:none">View run</a>
+        </div>
+        <div id="ctrlReleaseInfo" class="hint"></div>
+      </div>
+
+      <div class="card">
         <h3>🌐 Website — web-dashboard</h3>
         <div class="desc">Deploys your website to the VM (<code>/site/</code>).</div>
         <div id="webRunStatus">Loading…</div>
@@ -236,7 +248,7 @@
     <div class="field">
       <label for="cfgGithubToken">GitHub Personal Access Token (PAT)</label>
       <input type="password" id="cfgGithubToken" autocomplete="off" placeholder="github_pat_… (leave empty to keep current)">
-      <div class="hint">Fine-grained PAT scoped to <b>target-android-app</b> and <b>web-dashboard</b> with <b>Actions: Read and write</b> and <b>Contents: Read and write</b>. Used by the Build buttons and the website deploy.</div>
+      <div class="hint">Fine-grained PAT scoped to <b>target-android-app</b>, <b>web-dashboard</b> and <b>zero-pc-app</b> with <b>Actions: Read and write</b> and <b>Contents: Read and write</b>. Used by the Build buttons and the website deploy.</div>
     </div>
     <div class="field">
       <label for="cfgNvidiaKey">NVIDIA Build API key</label>
@@ -339,7 +351,7 @@
       $("#pillNvidia").className = "pill " + (c.has_nvidia_key ? "ok" : "bad");
       $("#pillGithub").textContent = "GitHub token: " + (c.has_github_token ? "configured" : "missing");
       $("#pillGithub").className = "pill " + (c.has_github_token ? "ok" : "bad");
-      $("#pillRepos").textContent = "Repos: " + c.repo_app + ", " + c.repo_web;
+      $("#pillRepos").textContent = "Repos: " + c.repo_app + ", " + c.repo_web + (c.repo_controller ? ", " + c.repo_controller : "");
       $("#cfgDefaultModel").value = c.default_model || "";
     } catch (e) { /* ignore */ }
   }
@@ -526,6 +538,20 @@
       const s = await api("/api/github/status");
       renderRun("appRun", s.app);
       renderRun("webRun", s.web);
+      renderRun("ctrlRun", s.controller);
+      const ctrlRel = s.controller_release;
+      const ctrlLink = $("#downloadCtrlLink");
+      const ctrlInfo = $("#ctrlReleaseInfo");
+      if (ctrlRel && !ctrlRel.error && ctrlRel.assets && ctrlRel.assets.length) {
+        const capk = ctrlRel.assets.find((a) => a.name.endsWith(".apk")) || ctrlRel.assets[0];
+        ctrlLink.href = capk.download_url;
+        ctrlLink.textContent = "Download " + capk.name + " (" + (capk.size / 1048576).toFixed(1) + " MB)";
+        ctrlLink.style.display = "inline-block";
+        ctrlInfo.innerHTML = 'Release <a href="' + ctrlRel.html_url + '" target="_blank" rel="noopener">' + ctrlRel.tag_name + "</a> · published " + (ctrlRel.published_at ? new Date(ctrlRel.published_at).toLocaleString() : "?");
+      } else {
+        ctrlLink.style.display = "none";
+        ctrlInfo.textContent = ctrlRel && ctrlRel.error ? "Release error: " + ctrlRel.error : "No release asset yet — run Rebuild App.";
+      }
       const rel = s.release;
       const apkLink = $("#downloadApkLink");
       const relInfo = $("#releaseInfo");
@@ -539,7 +565,7 @@
         apkLink.style.display = "none";
         relInfo.textContent = rel && rel.error ? "Release error: " + rel.error : "No release asset yet — run Build APK.";
       }
-      const active = [s.app, s.web].some((r) => r && (r.status === "queued" || r.status === "in_progress"));
+      const active = [s.app, s.web, s.controller].some((r) => r && (r.status === "queued" || r.status === "in_progress"));
       if (active && !state.statusTimer) {
         state.statusTimer = setInterval(refreshStatus, 5000);
       } else if (!active && state.statusTimer) {
@@ -557,6 +583,17 @@
     try {
       await api("/api/github/build-apk", { method: "POST" });
       toast("APK build triggered 🚀");
+      setTimeout(refreshStatus, 1500);
+    } catch (e) {
+      toast(e.message, true);
+    } finally { btn.disabled = false; }
+  });
+  $("#ctrlBuildBtn").addEventListener("click", async () => {
+    const btn = $("#ctrlBuildBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/github/build-controller", { method: "POST" });
+      toast("App rebuild triggered 🚀");
       setTimeout(refreshStatus, 1500);
     } catch (e) {
       toast(e.message, true);
