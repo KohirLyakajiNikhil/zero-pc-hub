@@ -74,7 +74,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.2"
+HUB_VERSION = "3.3"
 
 # GitHub status is polled every 5 s by the app's Build tab. Cache it so a single
 # poll doesn't fan out into five GitHub API calls per client, and use a much
@@ -1252,13 +1252,50 @@ def latest_release(repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
         return {"error": str(exc)}
 
 
+_RELEASE_META_PREFIXES = (
+    "version_code:", "version_name:", "sha256:", "signing:", "commit:",
+    "automated build from", "built from", "apk sha256:",
+)
+
+
+def extract_release_notes(body: str) -> str:
+    """Return the human-readable release notes from a release body.
+
+    New CI builds wrap the notes from CHANGELOG.md in
+    `<!-- release-notes --> ... <!-- /release-notes -->` markers.
+    Older bodies only have metadata lines, so strip those as a fallback.
+    """
+    raw = str(body or "")
+    m = re.search(
+        r"<!--\s*release-notes\s*-->(.*?)<!--\s*/release-notes\s*-->",
+        raw, flags=re.DOTALL | re.IGNORECASE,
+    )
+    if m:
+        notes = m.group(1).strip()
+        if notes:
+            return notes[:6000]
+    lines: List[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        low = stripped.lower()
+        if low == "---":
+            continue
+        if any(low.startswith(p) for p in _RELEASE_META_PREFIXES):
+            continue
+        if re.match(r"^[0-9a-f]{40}$", low):
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()[:6000]
+
+
 @app.get("/api/app/update")
 def app_update(version_code: int = 0):
     """Check the controller app's latest-dev release for a newer build.
 
-    The CI workflow writes `version_code: N` / `version_name: X` into the
-    release body, so the hub can tell the phone whether an update exists and
-    hand it the APK download URL. Downloading/installing happens on the phone.
+    The CI workflow writes `version_code: N` / `version_name: X` plus the
+    release notes from CHANGELOG.md into the release body, so the hub can tell
+    the phone whether an update exists, hand it the APK download URL and show
+    what's new. Downloading/installing happens on the phone.
     """
     rel = latest_release(GITHUB_REPO_CONTROLLER)
     base: Dict[str, Any] = {
@@ -1268,6 +1305,7 @@ def app_update(version_code: int = 0):
         "latest_version_name": "",
         "update_available": False,
         "download_url": "",
+        "release_notes": "",
         "size": 0,
         "published_at": "",
         "html_url": "",
@@ -1297,6 +1335,7 @@ def app_update(version_code: int = 0):
         "latest_version_name": latest_name,
         "update_available": bool(download_url) and latest_code > int(version_code),
         "download_url": download_url,
+        "release_notes": extract_release_notes(body),
         "size": int((apk or {}).get("size") or 0),
         "published_at": rel.get("published_at") or "",
         "html_url": rel.get("html_url") or "",
