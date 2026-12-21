@@ -10,7 +10,7 @@ app = FastAPI(title="Zero-PC Orchestrator")
 TAILSCALE_IP = os.getenv("TAILSCALE_IP", "0.0.0.0")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
 
-NVIDIA_BASE_URL = "https://api.build.nvidia.com/v1/chat/completions"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 
 class ChatRequest(BaseModel):
