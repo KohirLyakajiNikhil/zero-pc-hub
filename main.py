@@ -1123,7 +1123,11 @@ def app_update(version_code: int = 0):
     latest_code = int(m_code.group(1)) if m_code else 0
     latest_name = m_name.group(1) if m_name else ""
     assets = rel.get("assets") or []
-    apk = next((a for a in assets if str(a.get("name", "")).endswith(".apk")), None)
+    apk_assets = [a for a in assets if str(a.get("name", "")).lower().endswith(".apk")]
+    apk = next(
+        (a for a in apk_assets if "release" in str(a.get("name", "")).lower()),
+        apk_assets[0] if apk_assets else None,
+    )
     download_url = str((apk or {}).get("download_url") or "")
     base.update({
         "ok": True,
