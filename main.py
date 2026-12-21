@@ -47,6 +47,7 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_OWNER = os.getenv("GITHUB_OWNER", "KohirLyakajiNikhil")
 GITHUB_REPO_APP = os.getenv("GITHUB_REPO_APP", "target-android-app")
 GITHUB_REPO_WEB = os.getenv("GITHUB_REPO_WEB", "web-dashboard")
+GITHUB_REPO_CONTROLLER = os.getenv("GITHUB_REPO_CONTROLLER", "zero-pc-app")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "qwen/qwen4-35b-a3b")
 WEB_DIR = Path(os.getenv("WEB_DIR", str(Path.home() / "web-dashboard")))
 
@@ -275,6 +276,7 @@ async def get_config():
         "github_owner": GITHUB_OWNER,
         "repo_app": GITHUB_REPO_APP,
         "repo_web": GITHUB_REPO_WEB,
+        "repo_controller": GITHUB_REPO_CONTROLLER,
         "has_nvidia_key": bool(NVIDIA_API_KEY),
         "has_github_token": bool(GITHUB_TOKEN),
         "default_model": DEFAULT_MODEL,
@@ -392,6 +394,11 @@ async def deploy_web():
     return trigger_workflow(GITHUB_REPO_WEB, "deploy.yml")
 
 
+@app.post("/api/github/build-controller")
+async def build_controller():
+    return trigger_workflow(GITHUB_REPO_CONTROLLER, "build.yml")
+
+
 def latest_run(repo: str) -> Optional[Dict[str, Any]]:
     try:
         r = github_request("GET", f"https://api.github.com/repos/{GITHUB_OWNER}/{repo}/actions/runs?per_page=1")
@@ -415,9 +422,10 @@ def latest_run(repo: str) -> Optional[Dict[str, Any]]:
         return {"error": str(exc)}
 
 
-def latest_release() -> Optional[Dict[str, Any]]:
+def latest_release(repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    repo = repo or GITHUB_REPO_APP
     try:
-        r = github_request("GET", f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO_APP}/releases/tags/latest-dev")
+        r = github_request("GET", f"https://api.github.com/repos/{GITHUB_OWNER}/{repo}/releases/tags/latest-dev")
         if r.status_code == 404:
             return None
         if r.status_code != 200:
@@ -442,10 +450,13 @@ async def github_status():
     return {
         "app": latest_run(GITHUB_REPO_APP),
         "web": latest_run(GITHUB_REPO_WEB),
-        "release": latest_release(),
+        "controller": latest_run(GITHUB_REPO_CONTROLLER),
+        "release": latest_release(GITHUB_REPO_APP),
+        "controller_release": latest_release(GITHUB_REPO_CONTROLLER),
         "owner": GITHUB_OWNER,
         "repo_app": GITHUB_REPO_APP,
         "repo_web": GITHUB_REPO_WEB,
+        "repo_controller": GITHUB_REPO_CONTROLLER,
     }
 
 
