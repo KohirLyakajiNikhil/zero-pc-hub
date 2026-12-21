@@ -1,10 +1,11 @@
 import os
 import re
+import json
 import time
 import base64
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 
@@ -74,7 +75,7 @@ MODELS_CACHE_SECONDS = float(os.getenv("MODELS_CACHE_SECONDS", "300"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("zero-pc-hub")
 
-app = FastAPI(title="Zero-PC Hub", version="3.0")
+app = FastAPI(title="Zero-PC Hub", version="3.1")
 
 # ----------------------------------------------------------------------------
 # Helpers
@@ -295,23 +296,22 @@ def call_groq_chat(payload: Dict[str, Any], model: str, timeout: int = 180) -> D
     return post_llm(f"{GROQ_BASE}/chat/completions", p, headers, timeout, "Groq")
 
 
-def dispatch_chat(payload: Dict[str, Any], model: str) -> Dict[str, Any]:
+def dispatch_chat(payload: Dict[str, Any], model: str, timeout: int = 180) -> Dict[str, Any]:
     """Route a chat request to the right provider based on the model id prefix.
 
-    NVIDIA model ids have no Zero-PC prefix (e.g. qwen/qwen4-35b-a3b,
-    nvidia/nemotron-3.5-super-vl-120b-a12b), so anything without one of the
-    provider prefixes below goes to NVIDIA.
+    NVIDIA model ids have no Zero-PC prefix (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b),
+    so anything without one of the provider prefixes below goes to NVIDIA.
     """
     m = (model or "").strip()
     if m.startswith("pollinations/"):
-        return call_pollinations_chat(payload)
+        return call_pollinations_chat(payload, timeout=timeout)
     if m.startswith("openrouter/"):
-        return call_openrouter_chat(payload, m.split("/", 1)[1])
+        return call_openrouter_chat(payload, m.split("/", 1)[1], timeout=timeout)
     if m.startswith("gemini/"):
-        return call_gemini_chat(payload, m.split("/", 1)[1])
+        return call_gemini_chat(payload, m.split("/", 1)[1], timeout=timeout)
     if m.startswith("groq/"):
-        return call_groq_chat(payload, m.split("/", 1)[1])
-    return call_nvidia_chat(payload)
+        return call_groq_chat(payload, m.split("/", 1)[1], timeout=timeout)
+    return call_nvidia_chat(payload, timeout=timeout)
 
 
 def trigger_workflow(repo: str, workflow: str) -> Dict[str, Any]:
@@ -346,30 +346,11 @@ NON_CHAT_HINTS = (
     "topic-control", "nvclip",
 )
 
-# NVIDIA's /v1/models lists endpoints that are not always callable by every
-# account, plus some that hang for minutes on this hub's key. Verified on
-# 2026-12-21: keep the chat list to models that answer quickly and reliably,
-# and put the slow/legacy ones behind the "show all models" toggle.
-_NVIDIA_UNAVAILABLE_IDS = {
-    "bigcode/starcoder2-15b",
-    "google/gemma-3-12b-it",
-    "google/gemma-3-4b-it",
-    "nvidia/cosmos-reason1-7b",
-    "nvidia/cosmos-reason2-8b",
-    "nvidia/nemotron-3-ultra-550b-a55b",
-}
-
-_NVIDIA_SLOW_IDS = {
-    "qwen/qwen4-35b-a3b",
-    "z-ai/glm-5.3-flash",
-    "minimaxai/minimax-m3.1-flash",
-    "moonshotai/kimi-k3.1-pro",
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "poolside/laguna-xs-2.1",
-    "stepfun-ai/step-5-preview",
-    "thinkingmachines/inkling-2-small",
-}
-
+# Put models known to answer quickly near the top of the picker. This is only
+# an ordering preference — nothing is pruned here. Whether a model is usable is
+# decided dynamically by the ping sweep ("Ping & refresh" in the app / hub UI),
+# which records per-model health and hides unreachable models from `chat` until
+# a later ping succeeds again.
 _NVIDIA_CHAT_FIRST = [
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
@@ -419,6 +400,154 @@ _GROQ_FALLBACK_CHAT = [
 _models_lock = threading.Lock()
 _models_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
 
+# ----------------------------------------------------------------------------
+# Model health (ping sweep) — models are added/removed from the chat list based
+# on their ping result, persisted in model_health.json across restarts.
+# ----------------------------------------------------------------------------
+
+HEALTH_FILE = BASE_DIR / "model_health.json"
+PING_TIMEOUT = float(os.getenv("MODEL_PING_TIMEOUT", "20"))
+PING_WORKERS = int(os.getenv("MODEL_PING_WORKERS", "6"))
+
+_health_lock = threading.RLock()
+_health: Dict[str, Any] = {
+    "running": False,
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "total": 0,
+    "done": 0,
+    "results": {},  # model id -> {"ok": bool, "ms": int, "checked_at": float, "error": str}
+}
+
+
+def _load_health() -> None:
+    if not HEALTH_FILE.exists():
+        return
+    try:
+        raw = json.loads(HEALTH_FILE.read_text(encoding="utf-8"))
+        results = raw.get("results") if isinstance(raw, dict) else raw
+        if not isinstance(results, dict):
+            return
+        clean: Dict[str, Dict[str, Any]] = {}
+        for mid, r in results.items():
+            if not isinstance(r, dict):
+                continue
+            clean[str(mid)] = {
+                "ok": bool(r.get("ok")),
+                "ms": int(r.get("ms") or 0),
+                "checked_at": float(r.get("checked_at") or 0.0),
+                "error": str(r.get("error") or "")[:240],
+            }
+        with _health_lock:
+            _health["results"] = clean
+            _health["finished_at"] = max((r["checked_at"] for r in clean.values()), default=0.0)
+    except Exception as exc:
+        log.warning("Could not load model health file: %s", exc)
+
+
+def _save_health_locked() -> None:
+    """Write health results to disk. Caller must hold _health_lock."""
+    try:
+        payload = {"results": _health["results"]}
+        tmp = HEALTH_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(HEALTH_FILE)
+    except Exception as exc:
+        log.warning("Could not save model health file: %s", exc)
+
+
+def _health_snapshot() -> Dict[str, Any]:
+    with _health_lock:
+        results = {k: dict(v) for k, v in _health["results"].items()}
+        checked = max((r["checked_at"] for r in results.values()), default=0.0)
+        return {
+            "running": bool(_health["running"]),
+            "done": int(_health["done"]),
+            "total": int(_health["total"]),
+            "started_at": float(_health["started_at"]),
+            "finished_at": float(_health["finished_at"]),
+            "checked_at": float(checked),
+            "results": results,
+        }
+
+
+def _ping_one(entry: Dict[str, Any]) -> Dict[str, Any]:
+    mid = entry["id"]
+    started = time.time()
+    payload = {
+        "model": mid,
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "stream": False,
+    }
+    try:
+        data = dispatch_chat(payload, mid, timeout=PING_TIMEOUT)
+        if not isinstance(data.get("choices"), list) or not data.get("choices"):
+            raise HTTPException(status_code=502, detail="upstream returned no choices")
+        res = {"ok": True, "ms": int((time.time() - started) * 1000), "checked_at": time.time(), "error": ""}
+    except HTTPException as exc:
+        res = {"ok": False, "ms": int((time.time() - started) * 1000), "checked_at": time.time(), "error": str(exc.detail)[:240]}
+    except Exception as exc:
+        res = {"ok": False, "ms": int((time.time() - started) * 1000), "checked_at": time.time(), "error": str(exc)[:240]}
+    log.info("ping %s -> %s in %sms%s", mid, "ok" if res["ok"] else "FAIL", res["ms"], "" if res["ok"] else " (" + res["error"][:120] + ")")
+    return res
+
+
+def _run_health_sweep(entries: List[Dict[str, Any]]) -> None:
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, PING_WORKERS), thread_name_prefix="ping") as pool:
+            futs = {pool.submit(_ping_one, e): e["id"] for e in entries}
+            for fut in as_completed(futs):
+                mid = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:  # pragma: no cover
+                    res = {"ok": False, "ms": 0, "checked_at": time.time(), "error": str(exc)[:240]}
+                with _health_lock:
+                    _health["results"][mid] = res
+                    _health["done"] = int(_health["done"]) + 1
+                    _save_health_locked()
+    finally:
+        with _health_lock:
+            _health["running"] = False
+            _health["finished_at"] = time.time()
+        invalidate_models_cache()
+        log.info("model ping sweep finished")
+
+
+def start_health_sweep() -> Dict[str, Any]:
+    snapshot = _health_snapshot()
+    if snapshot["running"]:
+        return snapshot
+    catalog = fetch_catalog(force=True)
+    entries = [e for e in catalog.get("entries", []) if e.get("chat", True)]
+    with _health_lock:
+        if _health["running"]:
+            return _health_snapshot()
+        _health["running"] = True
+        _health["started_at"] = time.time()
+        _health["finished_at"] = 0.0
+        _health["done"] = 0
+        _health["total"] = len(entries)
+    log.info("model ping sweep started for %d models (timeout %ss, %d workers)", len(entries), PING_TIMEOUT, PING_WORKERS)
+    threading.Thread(target=_run_health_sweep, args=(entries,), name="model-ping", daemon=True).start()
+    return _health_snapshot()
+
+
+def reset_health() -> Dict[str, Any]:
+    with _health_lock:
+        _health["results"] = {}
+        _health["finished_at"] = 0.0
+        _health["done"] = 0
+        _health["total"] = 0
+        _save_health_locked()
+    invalidate_models_cache()
+    return _health_snapshot()
+
+
+_load_health()
+
 
 def is_chat_model(model_id: str) -> bool:
     low = model_id.lower()
@@ -452,10 +581,7 @@ def fetch_nvidia_entries() -> List[Dict[str, Any]]:
             timeout=25,
         )
         if r.status_code == 200:
-            ids = [
-                m.get("id") for m in r.json().get("data", [])
-                if m.get("id") and m.get("id") not in _NVIDIA_UNAVAILABLE_IDS
-            ]
+            ids = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
         else:
             log.warning("NVIDIA models list failed: %s %s", r.status_code, r.text[:200])
     except Exception as exc:
@@ -465,10 +591,7 @@ def fetch_nvidia_entries() -> List[Dict[str, Any]]:
     # Put verified-fast models at the top of the picker, then the rest.
     ordered = [mid for mid in _NVIDIA_CHAT_FIRST if mid in ids]
     ordered += [mid for mid in ids if mid not in ordered]
-    return [
-        _entry(mid, "nvidia", mid, free=False, chat=(is_chat_model(mid) and mid not in _NVIDIA_SLOW_IDS))
-        for mid in ordered
-    ]
+    return [_entry(mid, "nvidia", mid, free=False, chat=is_chat_model(mid)) for mid in ordered]
 
 
 def fetch_openrouter_entries() -> List[Dict[str, Any]]:
@@ -585,18 +708,39 @@ def build_catalog() -> Dict[str, Any]:
         nv, orows, gmrow, grq = [f.result() for f in futs]
 
     poll_note = (
-        "No API key needed. Anonymous tier: 1 reply every 45 seconds per network; "
+        "No key needed. Anonymous tier: ~1 reply every 45 seconds per network; "
         "a free Pollinations API key raises the limit."
     )
-    poll_rows: List[Dict[str, Any]] = []
     if POLLINATIONS_API_KEY:
         poll_note = "Free via Pollinations with your API key."
-        poll_rows = [
-            _entry("pollinations/openai-fast", "pollinations", "OpenAI Fast (GPT-6 Luna) · Pollinations", free=True, note=poll_note),
-        ]
+    poll_rows = [
+        _entry("pollinations/openai-fast", "pollinations", "OpenAI Fast (GPT-6 Luna) · Pollinations", free=True, note=poll_note),
+    ]
 
     entries: List[Dict[str, Any]] = nv + poll_rows + orows + gmrow + grq
-    chat_entries = [e for e in entries if e.get("chat", True)]
+
+    # Apply ping-based health: a model whose last ping failed is removed from
+    # `chat` (but stays in `all`); pinged-and-healthy models are ordered by
+    # latency, then never-pinged models in catalog order. Because the sweep
+    # pings every chat-capable entry (including unhealthy ones), a model that
+    # recovers is automatically re-added on the next ping.
+    health = _health_snapshot()
+    results = health["results"]
+    for e in entries:
+        h = results.get(e["id"])
+        if h is not None:
+            e["healthy"] = bool(h["ok"])
+            e["ping_ms"] = int(h["ms"])
+            if not h["ok"] and h.get("error"):
+                e["ping_error"] = h["error"]
+
+    candidates = [e for e in entries if e.get("chat", True)]
+    healthy = [e for e in candidates if results.get(e["id"], {}).get("ok") is True]
+    healthy.sort(key=lambda e: int(results[e["id"]].get("ms") or 0))
+    unchecked = [e for e in candidates if e["id"] not in results]
+    unhealthy_ids = [e["id"] for e in candidates if results.get(e["id"], {}).get("ok") is False]
+
+    chat_entries = healthy + unchecked
     chat_ids = [e["id"] for e in chat_entries]
     all_ids = [e["id"] for e in entries]
     default = DEFAULT_MODEL if DEFAULT_MODEL in chat_ids else (chat_ids[0] if chat_ids else DEFAULT_MODEL)
@@ -622,12 +766,11 @@ def build_catalog() -> Dict[str, Any]:
             "free": True, "chat_count": len(grq),
             "note": "Free key at console.groq.com/keys. Very fast open-source models with a generous free tier.",
         },
-    ]
-    if poll_rows:
-        providers.append({
+        {
             "id": "pollinations", "label": "Pollinations", "configured": True,
             "free": True, "chat_count": len(poll_rows), "note": poll_note,
-        })
+        },
+    ]
 
     model_info = {
         e["id"]: {k: v for k, v in e.items() if k != "id"}
@@ -640,6 +783,7 @@ def build_catalog() -> Dict[str, Any]:
         "entries": entries,
         "model_info": model_info,
         "providers": providers,
+        "unhealthy": unhealthy_ids,
     }
 
 
@@ -725,7 +869,7 @@ def _config_payload() -> Dict[str, Any]:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "zero-pc-orchestrator", "ip": TAILSCALE_IP, "version": "3.0"}
+    return {"status": "ok", "service": "zero-pc-orchestrator", "ip": TAILSCALE_IP, "version": "3.1"}
 
 
 @app.get("/api/config")
@@ -807,7 +951,25 @@ def api_models(force: bool = False):
         "has_pollinations_key": bool(POLLINATIONS_API_KEY),
         "providers": data["providers"],
         "model_info": data["model_info"],
+        "unhealthy": data.get("unhealthy", []),
+        "health": _health_snapshot(),
+        "ping_timeout": PING_TIMEOUT,
     }
+
+
+@app.get("/api/models/health")
+def api_models_health():
+    return _health_snapshot()
+
+
+@app.post("/api/models/health/refresh")
+def api_models_health_refresh():
+    return start_health_sweep()
+
+
+@app.post("/api/models/health/reset")
+def api_models_health_reset():
+    return reset_health()
 
 
 @app.get("/models")
@@ -918,6 +1080,7 @@ def latest_release(repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
             "name": rel.get("name"),
             "html_url": rel.get("html_url"),
             "published_at": rel.get("published_at"),
+            "body": rel.get("body") or "",
             "assets": [
                 {"name": a.get("name"), "size": a.get("size"), "download_url": a.get("browser_download_url")}
                 for a in rel.get("assets", [])
@@ -925,6 +1088,54 @@ def latest_release(repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
         }
     except Exception as exc:
         return {"error": str(exc)}
+
+
+@app.get("/api/app/update")
+def app_update(version_code: int = 0):
+    """Check the controller app's latest-dev release for a newer build.
+
+    The CI workflow writes `version_code: N` / `version_name: X` into the
+    release body, so the hub can tell the phone whether an update exists and
+    hand it the APK download URL. Downloading/installing happens on the phone.
+    """
+    rel = latest_release(GITHUB_REPO_CONTROLLER)
+    base: Dict[str, Any] = {
+        "ok": False,
+        "current_version_code": int(version_code),
+        "latest_version_code": 0,
+        "latest_version_name": "",
+        "update_available": False,
+        "download_url": "",
+        "size": 0,
+        "published_at": "",
+        "html_url": "",
+        "error": "",
+    }
+    if rel is None:
+        base["error"] = f"No release found yet for {GITHUB_REPO_CONTROLLER}"
+        return base
+    if rel.get("error"):
+        base["error"] = str(rel["error"])
+        return base
+    body = str(rel.get("body") or "")
+    m_code = re.search(r"version_code:\s*(\d+)", body)
+    m_name = re.search(r"version_name:\s*([^\s]+)", body)
+    latest_code = int(m_code.group(1)) if m_code else 0
+    latest_name = m_name.group(1) if m_name else ""
+    assets = rel.get("assets") or []
+    apk = next((a for a in assets if str(a.get("name", "")).endswith(".apk")), None)
+    download_url = str((apk or {}).get("download_url") or "")
+    base.update({
+        "ok": True,
+        "latest_version_code": latest_code,
+        "latest_version_name": latest_name,
+        "update_available": bool(download_url) and latest_code > int(version_code),
+        "download_url": download_url,
+        "size": int((apk or {}).get("size") or 0),
+        "published_at": rel.get("published_at") or "",
+        "html_url": rel.get("html_url") or "",
+    })
+    return base
 
 
 _status_lock = threading.Lock()
