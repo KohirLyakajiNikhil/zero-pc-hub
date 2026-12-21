@@ -101,6 +101,15 @@
   iframe { width: 100%; height: 100%; border: 1px solid var(--border); border-radius: 10px; background: white; }
   .preview-wrap { flex: 1; min-height: 180px; display: none; }
   .preview-wrap.show { display: block; }
+  .site-thread { display: flex; flex-direction: column; gap: 8px; max-height: 210px; overflow-y: auto; padding: 8px; background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; }
+  .site-thread:empty { display: none; }
+  .site-msg { font-size: 13px; line-height: 1.4; padding: 8px 10px; border-radius: 12px; max-width: 90%; word-wrap: break-word; }
+  .site-msg.user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 4px; }
+  .site-msg.assistant { align-self: flex-start; background: white; border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+  .site-msg.error { align-self: flex-start; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+  .site-msg .meta { display: block; font-size: 10.5px; color: var(--muted); margin-top: 3px; }
+  .msg details ul.steps { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+  .msg details ul.steps li { margin-bottom: 3px; }
 
   /* Modal */
   .modal { position: fixed; inset: 0; background: rgba(15,23,42,.55); display: flex; align-items: flex-end; justify-content: center; z-index: 50; }
@@ -204,13 +213,16 @@
   <section id="tab-site" class="panel">
     <div class="scroll" style="display:flex;flex-direction:column;gap:10px;">
       <div class="card">
-        <h3>✨ Build a website with AI</h3>
-        <div class="desc">Model: <span id="siteModelName"></span> (change it in the Chat tab)</div>
-        <textarea id="sitePrompt" placeholder="Describe the website you want… e.g. 'A dark-themed portfolio for a photographer with a gallery grid and contact section'"></textarea>
+        <h3>✨ Website builder chat</h3>
+        <div class="desc">Model: <span id="siteModelName"></span> · tell it what to build or change — every reply returns the complete updated page.</div>
+        <div id="siteThread" class="site-thread"></div>
+        <textarea id="sitePrompt" placeholder="Describe a new website or a change… e.g. 'Make the hero darker and add a pricing section'"></textarea>
         <div class="actions">
           <button class="btn" id="generateSiteBtn">Generate</button>
+          <button class="btn secondary" id="newSiteBtn">New site</button>
           <button class="btn secondary" id="loadCurrentSiteBtn">Load current site</button>
         </div>
+        <div id="siteMsg" class="hint"></div>
       </div>
 
       <div class="card" style="flex:1;min-height:0;">
@@ -228,7 +240,6 @@
           <button class="btn" id="deploySiteBtn" disabled>Deploy Live</button>
           <a href="/site/" target="_blank" rel="noopener" class="btn secondary" style="text-decoration:none">Open /site/</a>
         </div>
-        <div id="siteMsg" class="hint"></div>
       </div>
     </div>
   </section>
@@ -278,6 +289,11 @@
       <div class="hint">Pollinations works anonymously with ~1 reply / 45 s limits; a free key raises the limit.</div>
     </div>
     <div class="field">
+      <label for="cfgKiloKey">Kilo Gateway key (optional)</label>
+      <input type="password" id="cfgKiloKey" autocomplete="off" placeholder="Optional — Kilo free models work keyless (~200 req/hour)">
+      <div class="hint">Kilo Gateway and Free.ai free models are always available without a key. A Kilo API key raises rate limits.</div>
+    </div>
+    <div class="field">
       <label for="cfgDefaultModel">Default model</label>
       <input type="text" id="cfgDefaultModel" placeholder="nvidia/nemotron-3.5-super-vl-120b-a12b">
     </div>
@@ -304,6 +320,8 @@
     config: null,
     sending: false,
     statusTimer: null,
+    site: { html: "", history: [] },
+    siteSending: false,
   };
 
   // ---------- utils ----------
@@ -374,8 +392,8 @@
       $("#pillGithub").textContent = "GitHub token: " + (c.has_github_token ? "configured" : "missing");
       $("#pillGithub").className = "pill " + (c.has_github_token ? "ok" : "bad");
       const freeOn = ["has_openrouter_key", "has_gemini_key", "has_groq_key"].filter((k) => c[k]).length;
-      $("#pillFree").textContent = "Free providers: " + freeOn + "/3" + (c.has_pollinations_key ? " + Pollinations" : "");
-      $("#pillFree").className = "pill " + (freeOn || c.has_pollinations_key ? "ok" : "bad");
+      $("#pillFree").textContent = "Keyless free: Kilo, Free.ai, Pollinations · keyed: " + freeOn + "/3" + (c.has_kilo_key ? " + Kilo key" : "");
+      $("#pillFree").className = "pill ok";
       $("#pillRepos").textContent = "Repos: " + c.repo_app + ", " + c.repo_web + (c.repo_controller ? ", " + c.repo_controller : "");
       $("#cfgDefaultModel").value = c.default_model || "";
     } catch (e) { /* ignore */ }
@@ -396,6 +414,7 @@
     const gmk = $("#cfgGeminiKey").value.trim();
     const grqk = $("#cfgGroqKey").value.trim();
     const plk = $("#cfgPollinationsKey").value.trim();
+    const klk = $("#cfgKiloKey").value.trim();
     if (gt) body.github_token = gt;
     if (nk) body.nvidia_api_key = nk;
     if (dm) body.default_model = dm;
@@ -403,6 +422,7 @@
     if (gmk) body.gemini_api_key = gmk;
     if (grqk) body.groq_api_key = grqk;
     if (plk) body.pollinations_api_key = plk;
+    if (klk) body.kilo_api_key = klk;
     if (!Object.keys(body).length) { $("#cfgResult").textContent = "Nothing to save."; return; }
     $("#saveConfigBtn").disabled = true;
     try {
@@ -417,6 +437,7 @@
       $("#cfgGeminiKey").value = "";
       $("#cfgGroqKey").value = "";
       $("#cfgPollinationsKey").value = "";
+      $("#cfgKiloKey").value = "";
       await loadConfig();
       await loadModels(true);
       toast("Settings saved");
@@ -499,7 +520,7 @@
     const box = $("#chatMessages");
     box.innerHTML = "";
     if (!state.messages.length) {
-      box.innerHTML = '<div class="msg assistant">👋 Hi! Pick a model above and start chatting — or use the <b>Build</b> / <b>Website</b> tabs to build from your phone.</div>';
+      box.innerHTML = '<div class="msg assistant">👋 Hi! I\'m connected to your <b>GitHub</b> and <b>VM hub</b>. Pick a model and ask me to inspect or edit your repos, commit changes, trigger Android APK builds, check releases and give you the APK link — or use the <b>Website</b> tab to design your site.</div>';
     }
     state.messages.forEach((m) => box.appendChild(messageEl(m)));
     box.scrollTop = box.scrollHeight;
@@ -508,11 +529,18 @@
     const div = document.createElement("div");
     div.className = "msg " + m.role + (m.error ? " error" : "");
     let html = "";
+    if (m.role === "assistant" && m.steps && m.steps.length) {
+      const items = m.steps.map((s) =>
+        "<li><b>" + escapeHtml(s.tool) + "</b>" + (s.ok === false ? " ❌" : "") +
+        " — " + escapeHtml(s.summary || s.args || "") + "</li>"
+      ).join("");
+      html += "<details open><summary>🔧 " + m.steps.length + " GitHub/VM action" + (m.steps.length === 1 ? "" : "s") + "</summary><ul class=\"steps\">" + items + "</ul></details>";
+    }
     if (m.reasoning && m.role === "assistant") {
       html += "<details><summary>💭 Reasoning</summary><pre>" + escapeHtml(m.reasoning) + "</pre></details>";
     }
     if (m.content) {
-      html = renderMarkdown(m.content) + html;
+      html += renderMarkdown(m.content);
     } else if (m.role === "assistant") {
       html += '<div class="meta">(No final answer' + (m.finish_reason ? " — finish: " + escapeHtml(m.finish_reason) : "") + ')</div>';
     }
@@ -563,10 +591,10 @@
       const history = state.messages.filter((m) => !m.error && m.content).map((m) => ({ role: m.role, content: m.content }));
       const r = await api("/api/chat", {
         method: "POST",
-        body: { model: state.model, messages: history, temperature: 0.7, max_tokens: 2048 },
+        body: { model: state.model, messages: history, temperature: 0.7, max_tokens: 2048, agent: true },
       });
       wait.remove();
-      appendMessage({ role: "assistant", content: r.content || "", reasoning: r.reasoning || "", finish_reason: r.finish_reason, model: r.model });
+      appendMessage({ role: "assistant", content: r.content || "", reasoning: r.reasoning || "", finish_reason: r.finish_reason, model: r.model, steps: r.steps || [] });
       if (!r.content && r.reasoning) {
         appendMessage({ role: "assistant", content: "", error: true, finish_reason: r.finish_reason });
       }
@@ -676,11 +704,38 @@
     } finally { btn.disabled = false; }
   });
 
-  // ---------- website builder ----------
+  // ---------- website builder (conversational) ----------
+  function saveSiteHistory() {
+    try { localStorage.setItem("zpc_site_history", JSON.stringify(state.site.history.slice(-30))); } catch (e) {}
+  }
+  function renderSiteThread() {
+    const box = $("#siteThread");
+    box.innerHTML = "";
+    state.site.history.forEach((m) => {
+      const div = document.createElement("div");
+      div.className = "site-msg " + (m.error ? "error" : m.role);
+      let inner = escapeHtml(m.content || "").replace(/\n/g, "<br>");
+      if (m.model) {
+        inner += '<span class="meta">' + escapeHtml(m.model) +
+          (m.chars ? " · " + m.chars + " chars" : "") + "</span>";
+      }
+      div.innerHTML = inner;
+      box.appendChild(div);
+    });
+    box.scrollTop = box.scrollHeight;
+    const hasHtml = !!(state.site.html && state.site.html.trim());
+    if (!state.siteSending) $("#generateSiteBtn").textContent = hasHtml ? "Send update" : "Generate";
+    $("#deploySiteBtn").disabled = !hasHtml;
+  }
   function setPreview(html) {
-    $("#siteHtml").value = html || "";
-    $("#sitePreview").srcdoc = html || "";
-    $("#deploySiteBtn").disabled = !(html && html.trim());
+    state.site.html = html || "";
+    $("#siteHtml").value = state.site.html;
+    $("#sitePreview").srcdoc = state.site.html;
+    $("#previewWrap").classList.add("show");
+    $("#siteHtml").style.display = "none";
+    $("#toggleEditBtn").textContent = "Edit HTML";
+    $("#deploySiteBtn").disabled = !(state.site.html && state.site.html.trim());
+    if (!state.siteSending) $("#generateSiteBtn").textContent = state.site.html.trim() ? "Send update" : "Generate";
   }
   $("#toggleEditBtn").addEventListener("click", () => {
     const ta = $("#siteHtml");
@@ -688,6 +743,7 @@
     const showingEdit = ta.style.display !== "none";
     if (showingEdit) {
       // switching from edit -> preview
+      state.site.html = ta.value;
       pv.classList.add("show");
       ta.style.display = "none";
       $("#sitePreview").srcdoc = ta.value;
@@ -699,48 +755,71 @@
     }
   });
   $("#siteHtml").addEventListener("input", () => {
-    $("#deploySiteBtn").disabled = !$("#siteHtml").value.trim();
+    state.site.html = $("#siteHtml").value;
+    $("#deploySiteBtn").disabled = !state.site.html.trim();
   });
-  $("#generateSiteBtn").addEventListener("click", async () => {
+  async function sendSitePrompt() {
     const prompt = $("#sitePrompt").value.trim();
-    if (!prompt) { toast("Describe the website first", true); return; }
+    if (!prompt) { toast("Describe the website or the change first", true); return; }
     if (!state.model) { toast("No model selected", true); return; }
+    if (state.siteSending) return;
     const btn = $("#generateSiteBtn");
+    const ta = $("#siteHtml");
+    if (ta.style.display !== "none") state.site.html = ta.value;
+    const priorHistory = state.site.history.filter((m) => !m.error).map((m) => ({ role: m.role, content: m.content }));
+    const isFirst = !(state.site.html && state.site.html.trim());
+    state.site.history.push({ role: "user", content: prompt });
+    saveSiteHistory();
+    state.siteSending = true;
+    renderSiteThread();
     btn.disabled = true;
-    const old = btn.textContent;
-    btn.textContent = "Generating…";
-    $("#siteMsg").textContent = "Asking " + state.model + " to design your site… (can take up to ~1 min)";
+    btn.textContent = isFirst ? "Generating…" : "Updating…";
+    $("#sitePrompt").value = "";
+    $("#siteMsg").textContent = "Asking " + state.model + " to " + (isFirst ? "design your site" : "update your site") + "… (can take 1–2 min)";
     try {
-      const r = await api("/api/website/generate", {
-        method: "POST",
-        body: { prompt, model: state.model, max_tokens: 4096 },
-      });
+      const body = { prompt, model: state.model, max_tokens: 8192, history: priorHistory };
+      if (!isFirst) body.current_html = state.site.html;
+      const r = await api("/api/website/generate", { method: "POST", body });
       setPreview(r.html);
-      $("#sitePreview").srcdoc = r.html;
-      $("#previewWrap").classList.add("show");
-      $("#siteHtml").style.display = "none";
-      $("#toggleEditBtn").textContent = "Edit HTML";
-      $("#siteMsg").textContent = "Generated " + (r.html.length || 0) + " chars with " + (r.model || state.model) + ". Preview below — deploy when ready.";
+      const note = "Updated " + (r.html.length || 0) + " characters" +
+        (r.continuations ? " (auto-completed after truncation)" : "") + " — complete HTML ready to deploy.";
+      state.site.history.push({ role: "assistant", content: note, model: r.model || state.model, chars: r.html.length || 0 });
+      $("#siteMsg").textContent = "Done: " + note;
     } catch (e) {
+      state.site.history.push({ role: "assistant", content: e.message, error: true });
       $("#siteMsg").textContent = "Error: " + e.message;
       toast(e.message, true);
     } finally {
-      btn.disabled = false;
-      btn.textContent = old;
+      state.siteSending = false;
+      saveSiteHistory();
+      renderSiteThread();
+      $("#generateSiteBtn").disabled = false;
     }
+  }
+  $("#generateSiteBtn").addEventListener("click", sendSitePrompt);
+  $("#newSiteBtn").addEventListener("click", () => {
+    state.site.html = "";
+    state.site.history = [];
+    saveSiteHistory();
+    setPreview("");
+    renderSiteThread();
+    $("#siteMsg").textContent = "New site started — describe what you want to build.";
   });
-  $("#loadCurrentSiteBtn").addEventListener("click", async () => {
+  async function loadCurrentSite(showToast) {
     try {
       const r = await api("/api/website/current");
-      if (!r.html) { toast("No current site found", true); return; }
+      if (!r.html) { if (showToast !== false) toast("No current site found", true); return; }
+      state.site.history = [{
+        role: "assistant",
+        content: "Loaded the current live page (" + r.html.length + " characters). Ask for any change to refine it.",
+      }];
+      saveSiteHistory();
       setPreview(r.html);
-      $("#sitePreview").srcdoc = r.html;
-      $("#previewWrap").classList.add("show");
-      $("#siteHtml").style.display = "none";
-      $("#toggleEditBtn").textContent = "Edit HTML";
+      renderSiteThread();
       $("#siteMsg").textContent = "Loaded current /site/index.html (" + r.html.length + " chars)";
-    } catch (e) { toast(e.message, true); }
-  });
+    } catch (e) { if (showToast !== false) toast(e.message, true); }
+  }
+  $("#loadCurrentSiteBtn").addEventListener("click", () => loadCurrentSite(true));
   $("#deploySiteBtn").addEventListener("click", async () => {
     const html = $("#siteHtml").value;
     if (!html.trim()) { toast("No HTML to deploy", true); return; }
@@ -767,7 +846,22 @@
 
   // ---------- init ----------
   try { state.messages = JSON.parse(localStorage.getItem("zpc_messages") || "[]") || []; } catch (e) { state.messages = []; }
+  try { state.site.history = JSON.parse(localStorage.getItem("zpc_site_history") || "[]") || []; } catch (e) { state.site.history = []; }
   renderMessages();
+  renderSiteThread();
+  api("/api/website/current").then((r) => {
+    if (r && r.html) {
+      setPreview(r.html);
+      if (!state.site.history.length) {
+        state.site.history = [{
+          role: "assistant",
+          content: "Loaded the current live page (" + r.html.length + " characters). Ask for any change to refine it.",
+        }];
+        saveSiteHistory();
+        renderSiteThread();
+      }
+    }
+  }).catch(() => {});
   checkHealth();
   loadConfig();
   loadModels(false);
