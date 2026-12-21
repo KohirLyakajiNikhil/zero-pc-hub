@@ -345,6 +345,19 @@ def dispatch_chat(payload: Dict[str, Any], model: str, timeout: int = 180) -> Di
     return call_nvidia_chat(payload, timeout=timeout)
 
 
+def apply_effort(payload: Dict[str, Any], effort: Optional[str]) -> Dict[str, Any]:
+    """Attach a reasoning-effort hint to the payload for providers that support it.
+
+    NVIDIA Build and OpenRouter both accept `reasoning_effort` (none/low/medium/high).
+    Other providers ignore unknown fields gracefully.
+    """
+    if effort and effort != "none":
+        p = dict(payload)
+        p["reasoning_effort"] = effort
+        return p
+    return payload
+
+
 def trigger_workflow(repo: str, workflow: str) -> Dict[str, Any]:
     if not GITHUB_TOKEN:
         raise HTTPException(status_code=400, detail="GitHub token is not configured on the server. Open Settings and add a PAT with Actions + Contents read/write.")
@@ -962,6 +975,7 @@ class ChatRequest(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 2048
     agent: bool = True
+    effort: Optional[str] = None
 
 
 class WebsiteGenerateRequest(BaseModel):
@@ -970,6 +984,7 @@ class WebsiteGenerateRequest(BaseModel):
     current_html: Optional[str] = None
     history: Optional[List[ChatMessage]] = None
     max_tokens: int = 8192
+    effort: Optional[str] = None
 
 
 class WebsiteDeployRequest(BaseModel):
@@ -1135,7 +1150,7 @@ def api_chat(req: ChatRequest):
     if req.agent:
         started = time.time()
         try:
-            result = run_dev_agent(model, history, req.temperature, req.max_tokens)
+            result = run_dev_agent(model, history, req.temperature, req.max_tokens, effort=req.effort)
         except HTTPException as exc:
             log.warning("agent chat model=%s failed in %.1fs: HTTP %s %s", model, time.time() - started, exc.status_code, str(exc.detail)[:200])
             raise
@@ -1150,7 +1165,7 @@ def api_chat(req: ChatRequest):
     }
     started = time.time()
     try:
-        data = dispatch_chat(payload, model)
+        data = dispatch_chat(apply_effort(payload, req.effort), model)
     except HTTPException as exc:
         log.warning("chat model=%s failed in %.1fs: HTTP %s %s", model, time.time() - started, exc.status_code, str(exc.detail)[:200])
         raise
@@ -1943,7 +1958,7 @@ def _summarize_tool_result(tool: str, result: Any) -> str:
     return json.dumps(result, ensure_ascii=False)[:180]
 
 
-def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float = 0.7, max_tokens: int = 2048) -> Dict[str, Any]:
+def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float = 0.7, max_tokens: int = 2048, effort: Optional[str] = None) -> Dict[str, Any]:
     messages: List[Dict[str, Any]] = [{"role": "system", "content": dev_system_prompt()}]
     for m in history:
         role = m.get("role")
@@ -1983,7 +1998,7 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
             payload["tools"] = DEV_TOOLS
             payload["tool_choice"] = "auto"
         try:
-            data = dispatch_chat(payload, model, timeout=120)
+            data = dispatch_chat(apply_effort(payload, effort), model, timeout=120)
         except HTTPException as exc:
             if tools_available and not steps and exc.status_code in (400, 404, 422):
                 log.warning("model %s rejected tools (%s); retrying plain", model, str(exc.detail)[:160])
@@ -2152,13 +2167,13 @@ def website_generate(req: WebsiteGenerateRequest):
     attempt = 0
     while attempt < 3:
         attempt += 1
-        data = dispatch_chat({
+        data = dispatch_chat(apply_effort({
             "model": model,
             "messages": messages,
             "temperature": 0.4,
             "max_tokens": budget,
             "stream": False,
-        }, model, timeout=170)
+        }, req.effort), model, timeout=170)
         used_model = data.get("model") or used_model
         ex = extract_assistant(data)
         finish_reason = ex.get("finish_reason") or ""
