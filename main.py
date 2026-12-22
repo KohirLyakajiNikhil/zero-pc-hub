@@ -2428,7 +2428,7 @@ def api_projects_web_stop(req: ProjectNameRequest):
 # read build/release status on the user's VM hub.
 # ----------------------------------------------------------------------------
 
-DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "10"))
+DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "15"))
 DEV_AGENT_TOOL_RESULT_LIMIT = 6000
 
 
@@ -2481,6 +2481,14 @@ def dev_system_prompt() -> str:
         "deploy_web_project(name), then give the user the live URL (http://" + TAILSCALE_IP + ":<port>/) and mention it is managed from the Build tab.\n"
         "- 'Build/change PoojaMic or Zero-PC Controller': read files, write_files, the push triggers CI automatically; use trigger_workflow if needed, then get_build_status.\n"
         "- 'Manage the VM / install something / check disk or services': run_vm_command or get_vm_status.\n\n"
+        "BUILD ERROR FIXING:\n"
+        "When get_project_build returns ok=false with an error/log_tail (e.g. a Kotlin compile error):\n"
+        "1) Read the error from the build result carefully — it names the file and line.\n"
+        "2) read_file that source file from the project repo.\n"
+        "3) write_files the corrected full file content (do not send partial snippets).\n"
+        "4) build_project again.\n"
+        "5) get_project_build to verify.\n"
+        "Do not give up after one failed build — fix the error and rebuild. Each fix cycle is 4–5 tool steps, so be efficient and do not repeat calls that already failed.\n\n"
         "Always use tools to check real facts instead of guessing. Never reveal tokens or secrets. Keep answers concise and practical: say exactly what you did, what is building/running, and what the user should do next."
     )
 
@@ -3370,9 +3378,24 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
 
     for step in range(DEV_AGENT_MAX_STEPS + 1):
         create_ok = any(s.get("tool") == "create_project" and s.get("ok") for s in steps)
+        last_build_failed = any(
+            s.get("tool") == "get_project_build" and not s.get("ok")
+            for s in steps[-3:]
+        )
         if creation_request and tools_available and not creation_nudged and step > 0 and not create_ok:
             messages.append({"role": "system", "content": _CREATE_NUDGE})
             creation_nudged = True
+        if last_build_failed and tools_available and not any(
+            s.get("tool") in ("read_file", "write_files", "build_project") for s in steps[-3:]
+        ):
+            messages.append({
+                "role": "system",
+                "content": (
+                    "BUILD FIX REQUIRED: The last Android build failed (ok=false). Do not give up. "
+                    "Read the error from get_project_build, read the failing source file with read_file, "
+                    "fix it with write_files (full file content), then build_project again and verify with get_project_build."
+                ),
+            })
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
