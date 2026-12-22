@@ -2178,11 +2178,16 @@ def _deploy_web_project(slug: str) -> Dict[str, Any]:
     active = _systemd_active(service)
     url = f"http://{TAILSCALE_IP}:{port}/"
     http_status = 0
-    try:
-        hr = http().get(url, timeout=4)
-        http_status = hr.status_code
-    except Exception:
-        http_status = 0
+    # node needs a moment to bind the port right after systemctl restart
+    for _ in range(12):
+        try:
+            hr = http().get(url, timeout=4)
+            http_status = hr.status_code
+            if http_status > 0:
+                break
+        except Exception:
+            http_status = 0
+        time.sleep(0.7)
     note = "Deployed live on the VM."
     if active != "active":
         note = f"Service is {active}. Check logs: sudo -n journalctl -u {service} -n 50 --no-pager"
