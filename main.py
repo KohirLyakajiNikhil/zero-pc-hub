@@ -2448,8 +2448,9 @@ def dev_system_prompt() -> str:
         "Android template = Jetpack Compose app (Kotlin, AGP 8.4, compileSdk 34, package com.zeropc.<name> unless given, MainActivity.kt is the UI). "
         "Web template = zero-dependency Node fullstack app (server.js + public/ index.html/styles.css/app.js + JSON file storage, API /api/items).\n"
         "- build_project(name): starts an Android RELEASE build on the VM with the project's own release keystore (~/.android-keystores, never in git) and uploads app-release.apk "
-        "to the repo's latest-dev GitHub release. It runs in the background (first build can take 2-5 min, later builds ~1 min). Poll get_project_build(name) to check progress; "
-        "the result includes the APK download_url. If it is still running after a couple of checks, tell the user the exact status and ask them to say 'check the build' shortly.\n"
+        "to the repo's latest-dev GitHub release. It runs in the background (first build can take 2-5 min, later builds ~1 min). Call get_project_build(name) at most twice in a reply; "
+        "if it is still running, STOP polling and tell the user the exact stage, that the Build tab follows the build automatically, and to tap Download APK there (or say 'check the build') when it finishes. "
+        "When done, the result includes the APK download_url.\n"
         "- deploy_web_project(name): pulls the repo on the VM, runs npm install/build if needed, (re)starts the systemd service zeropc-web-<name> bound to the Tailscale IP and returns the live URL "
         "(http://" + TAILSCALE_IP + ":<port>/). stop_web_project(name) stops it.\n"
         "- Edits to custom projects: read_file(repo='<name>', path) then write_files(repo='<name>', message, files), then build_project or deploy_web_project again. "
@@ -3290,6 +3291,14 @@ def _summarize_tool_result(tool: str, result: Any) -> str:
     return json.dumps(result, ensure_ascii=False)[:180]
 
 
+def _strip_tool_markup(text: Any) -> str:
+    """Remove raw tool-call markup that some models print as text instead of structured tool_calls."""
+    out = str(text or "")
+    out = re.sub(r"<\|tool_call:start\|>.*?(?:<\|tool_call:end\|>|$)", "", out, flags=re.DOTALL)
+    out = re.sub(r"<tool_call>.*?(?:</tool_call>|$)", "", out, flags=re.DOTALL)
+    return out.strip()
+
+
 def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float = 0.7, max_tokens: int = 2048, effort: Optional[str] = None) -> Dict[str, Any]:
     messages: List[Dict[str, Any]] = [{"role": "system", "content": dev_system_prompt()}]
     for m in history:
@@ -3350,7 +3359,7 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
         add_usage(data.get("usage"))
         choice = (data.get("choices") or [{}])[0] or {}
         msg = choice.get("message") or {}
-        content = _content_text(msg.get("content"))
+        content = _strip_tool_markup(_content_text(msg.get("content")))
         reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
         if reasoning:
             reasoning_parts.append(str(reasoning))
@@ -3405,6 +3414,9 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 lines.append("Actions that failed:")
                 for s in failed:
                     lines.append(f"  ✗ {s['tool']}: {s['summary']}")
+            if any(s.get("tool") == "get_project_build" for s in steps):
+                lines.append("")
+                lines.append("If the Android build is still running, the Build tab tracks it automatically and shows Download APK when it finishes.")
             if step >= DEV_AGENT_MAX_STEPS:
                 lines.append("")
                 lines.append("Reached the maximum number of agent steps — some work may still be pending.")
