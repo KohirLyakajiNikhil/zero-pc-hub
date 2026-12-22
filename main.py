@@ -12,7 +12,7 @@ from typing import List, Optional, Dict, Any, Tuple
 from urllib.parse import quote
 
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -74,7 +74,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.3"
+HUB_VERSION = "3.4"
 
 # GitHub status is polled every 5 s by the app's Build tab. Cache it so a single
 # poll doesn't fan out into five GitHub API calls per client, and use a much
@@ -87,6 +87,36 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("zero-pc-hub")
 
 app = FastAPI(title="Zero-PC Hub", version=HUB_VERSION)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.time()
+    client = request.client
+    client_str = f"{client.host}:{client.port}" if client else "unknown"
+    try:
+        response = await call_next(request)
+        dur_ms = int((time.time() - start) * 1000)
+        log.info(
+            "HTTP %s %s -> %s in %sms client=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            dur_ms,
+            client_str,
+        )
+        return response
+    except Exception as exc:
+        dur_ms = int((time.time() - start) * 1000)
+        log.error(
+            "HTTP %s %s -> ERROR %s in %sms client=%s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            dur_ms,
+            client_str,
+        )
+        raise
 
 # ----------------------------------------------------------------------------
 # Helpers
@@ -2055,8 +2085,26 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
 
     if not final_content.strip():
         if steps:
-            lines = [f"- {s['tool']}: {s['summary']}" for s in steps]
-            final_content = "I ran these GitHub/VM actions:\n" + "\n".join(lines) + "\n\nAsk me to continue if you want the next step."
+            done = [s for s in steps if s["ok"]]
+            failed = [s for s in steps if not s["ok"]]
+            lines = []
+            if done:
+                lines.append("Actions completed:")
+                for s in done:
+                    lines.append(f"  ✓ {s['tool']}: {s['summary']}")
+            if failed:
+                lines.append("")
+                lines.append("Actions that failed:")
+                for s in failed:
+                    lines.append(f"  ✗ {s['tool']}: {s['summary']}")
+            if step >= DEV_AGENT_MAX_STEPS:
+                lines.append("")
+                lines.append("Reached the maximum number of agent steps — some work may still be pending.")
+                lines.append("Ask me to continue if you want me to pick up where I left off.")
+            else:
+                lines.append("")
+                lines.append("Ask me to continue if you want the next step.")
+            final_content = "\n".join(lines)
         elif not finish_reason:
             finish_reason = "empty"
     return {
