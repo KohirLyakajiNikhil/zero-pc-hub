@@ -4,7 +4,13 @@ import json
 import time
 import uuid
 import base64
+import getpass
+import hashlib
+import html as html_lib
 import logging
+import secrets
+import shlex
+import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -75,7 +81,22 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.4"
+HUB_VERSION = "3.6"
+
+# GCP project defaults (the VM runs with a service account that has
+# roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
+GCP_PROJECT_DEFAULT = os.getenv("GCP_PROJECT", "project-4eb7ba4b-628d-4ee9-85b")
+GCP_ZONE_DEFAULT = os.getenv("GCP_ZONE", "us-west1-a")
+GCP_INSTANCE_DEFAULT = os.getenv("GCP_INSTANCE", "zero-pc-hub-v2")
+
+# Custom projects created from chat on the VM.
+PROJECTS_DIR = Path(os.getenv("PROJECTS_DIR", str(Path.home() / "projects")))
+PROJECTS_FILE = BASE_DIR / "projects.json"
+KEYSTORE_DIR = Path(os.getenv("KEYSTORE_DIR", str(Path.home() / ".android-keystores")))
+TEMPLATES_DIR = BASE_DIR / "templates"
+ANDROID_SDK_DIR = Path(os.getenv("ANDROID_SDK_DIR", str(Path.home() / "android-sdk")))
+WEB_PROJECT_PORT_START = int(os.getenv("WEB_PROJECT_PORT_START", "8100"))
+BUILTIN_REPOS = {GITHUB_REPO_APP, GITHUB_REPO_WEB, GITHUB_REPO_CONTROLLER}
 
 # GitHub status is polled every 5 s by the app's Build tab. Cache it so a single
 # poll doesn't fan out into five GitHub API calls per client, and use a much
@@ -1034,6 +1055,24 @@ class ConfigUpdate(BaseModel):
     kilo_api_key: Optional[str] = None
 
 
+class GcpActionRequest(BaseModel):
+    name: str
+    action: str
+    zone: Optional[str] = ""
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str
+    title: Optional[str] = ""
+    type: str = "android"
+    description: Optional[str] = ""
+    package: Optional[str] = ""
+
+
+class ProjectNameRequest(BaseModel):
+    name: str
+
+
 # ----------------------------------------------------------------------------
 # Health / config
 # ----------------------------------------------------------------------------
@@ -1440,33 +1479,983 @@ def vm_tailscale():
 
 
 # ----------------------------------------------------------------------------
+# VM shell + tooling status (used by the dev agent to manage the VM directly)
+# ----------------------------------------------------------------------------
+
+_SECRET_ENV_KEYS = (
+    "NVIDIA_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY",
+    "POLLINATIONS_API_KEY", "KILO_API_KEY", "GITHUB_TOKEN",
+)
+_SECRET_PATTERNS = (
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"nvapi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),
+)
+
+
+def _is_secret_env_key(key: str) -> bool:
+    up = key.upper()
+    return key in _SECRET_ENV_KEYS or any(w in up for w in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+
+
+def _redact_secrets(text: str) -> str:
+    """Scrub known API keys/tokens out of command output or error messages."""
+    if not text:
+        return text
+    out = str(text)
+    for k, v in os.environ.items():
+        if v and len(v) >= 8 and _is_secret_env_key(k) and v in out:
+            out = out.replace(v, "[REDACTED]")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def _vm_env(include_secrets: bool = True) -> Dict[str, str]:
+    env = dict(os.environ)
+    extra = [
+        str(Path.home() / ".local/bin"),
+        str(ANDROID_SDK_DIR / "cmdline-tools" / "latest" / "bin"),
+        str(ANDROID_SDK_DIR / "platform-tools"),
+        "/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+    ]
+    cur = env.get("PATH", "")
+    env["PATH"] = ":".join(extra + ([cur] if cur else []))
+    env.setdefault("ANDROID_HOME", str(ANDROID_SDK_DIR))
+    env.setdefault("ANDROID_SDK_ROOT", str(ANDROID_SDK_DIR))
+    env.setdefault("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64")
+    env.setdefault("HOME", str(Path.home()))
+    if not include_secrets:
+        for k in list(env.keys()):
+            if _is_secret_env_key(k):
+                env.pop(k, None)
+    return env
+
+
+def _vm_run(cmd: str, timeout: int = 60, cwd: Optional[str] = None, max_output: int = 4000,
+            env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Run a bash command on the VM, capturing combined output (tail-biased)."""
+    started = time.time()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", cmd],
+            cwd=cwd or str(Path.home()),
+            env=env if env is not None else _vm_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        code = proc.returncode
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        code = 124
+        def _as_text(v: Any) -> str:
+            if v is None: return ""
+            return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+        stdout = _as_text(exc.stdout)
+        stderr = _as_text(exc.stderr) + f"\nTimed out after {timeout}s"
+    except Exception as exc:
+        return {"ok": False, "exit_code": -1, "output": _redact_secrets(f"{type(exc).__name__}: {exc}"), "truncated": False, "timed_out": False, "duration_ms": int((time.time() - started) * 1000)}
+    combined = _redact_secrets((stdout + ("\n" + stderr if stderr.strip() else "")).strip())
+    truncated = False
+    if len(combined) > max_output:
+        head = max_output // 3
+        combined = combined[:head] + "\n… (output truncated) …\n" + combined[-(max_output - head):]
+        truncated = True
+    return {
+        "ok": code == 0,
+        "exit_code": code,
+        "output": combined,
+        "truncated": truncated or timed_out,
+        "timed_out": timed_out,
+        "duration_ms": int((time.time() - started) * 1000),
+    }
+
+
+_FORBIDDEN_VM_CMDS: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"\bsystemctl\b[^\n;|&]*\b(stop|restart|disable|mask|kill)\b[^\n;|&]*\bzero-pc-hub\b"), "Refusing to stop or restart the hub service (zero-pc-hub) — it would cut off this chat."),
+    (re.compile(r"\b(pkill|killall)\b[^\n;|&]*(uvicorn|main\.py|python3?\b.*zero-pc)"), "Refusing to kill the hub process — it would cut off this chat."),
+    (re.compile(r"\b(shutdown|reboot|halt|poweroff|telinit)\b"), "Refusing to reboot or power off the VM from shell. Use the Cloud tab or ask the user."),
+    (re.compile(r"\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(\s|$|\*)"), "Refusing destructive rm on /."),
+    (re.compile(r"\b(mkfs|fdisk|parted|wipefs)\b"), "Refusing disk management command."),
+    (re.compile(r"\bdd\b[^\n;|&]*\bof=/dev/"), "Refusing raw device write."),
+    (re.compile(r"(^|[\s'\"=])\.env\b|/(\.env)\b"), "Refusing to access .env files — secrets stay on the VM only. Use hub tools instead."),
+    (re.compile(r"\.android-keystores|access_tokens\.db|credentials\.db|\.git-credentials|id_rsa|\.ssh/"), "Refusing to access keystores or credential files from shell."),
+]
+
+
+def _tool_run_vm_command(command: Any, timeout_seconds: Any = 60, cwd: Any = "") -> Dict[str, Any]:
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("command is required")
+    if len(cmd) > 4000:
+        raise ValueError("command is too long (max 4000 characters)")
+    for pat, reason in _FORBIDDEN_VM_CMDS:
+        if pat.search(cmd):
+            return {"ok": False, "error": reason}
+    try:
+        timeout = max(5, min(int(timeout_seconds or 60), 300))
+    except Exception:
+        timeout = 60
+    workdir = str(Path.home())
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd:
+        candidate = (Path.home() / raw_cwd).resolve() if not os.path.isabs(raw_cwd) else Path(raw_cwd).resolve()
+        home = Path.home().resolve()
+        if candidate != home and home not in candidate.parents:
+            raise ValueError("cwd must be inside the user's home directory")
+        workdir = str(candidate)
+    res = _vm_run(cmd, timeout=timeout, cwd=workdir, max_output=3600, env=_vm_env(include_secrets=False))
+    res["command"] = cmd[:200]
+    res["cwd"] = workdir
+    return res
+
+
+def _vm_quick_stats() -> Dict[str, Any]:
+    stats: Dict[str, Any] = {}
+    try:
+        l1, l5, l15 = os.getloadavg()
+        stats["load"] = [round(l1, 2), round(l5, 2), round(l15, 2)]
+    except Exception:
+        pass
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+        kv = dict(re.findall(r"^(\w+):\s+(\d+)", meminfo, re.M))
+        total = int(kv.get("MemTotal", 0)) // 1024
+        avail = int(kv.get("MemAvailable", 0)) // 1024
+        stats["memory_mb"] = {"total": total, "used": total - avail, "available": avail}
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage(str(Path.home()))
+        stats["disk_gb"] = {"total": round(du.total / 1e9, 1), "used": round(du.used / 1e9, 1), "free": round(du.free / 1e9, 1)}
+    except Exception:
+        pass
+    try:
+        stats["uptime_seconds"] = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+    except Exception:
+        pass
+    services: Dict[str, str] = {}
+    for svc in ("zero-pc-hub", "tailscaled", "docker"):
+        services[svc] = _systemd_active(svc)
+    stats["services"] = services
+    stats["tools"] = {t: bool(shutil.which(t)) for t in ("git", "node", "npm", "java", "docker", "gh", "gcloud", "python3", "jq", "rg", "sqlite3")}
+    stats["android_sdk"] = {
+        "platforms": sorted(p.name for p in (ANDROID_SDK_DIR / "platforms").glob("*")) if (ANDROID_SDK_DIR / "platforms").exists() else [],
+        "build_tools": sorted(p.name for p in (ANDROID_SDK_DIR / "build-tools").glob("*")) if (ANDROID_SDK_DIR / "build-tools").exists() else [],
+    }
+    return stats
+
+
+def _systemd_active(service: str) -> str:
+    try:
+        r = subprocess.run(["systemctl", "is-active", service], capture_output=True, text=True, timeout=5)
+        return (r.stdout or r.stderr or "unknown").strip()
+    except Exception:
+        return "unknown"
+
+
+# ----------------------------------------------------------------------------
+# GCP resource management (gcloud on the VM service account)
+# ----------------------------------------------------------------------------
+
+def _gcloud_bin() -> str:
+    return shutil.which("gcloud") or "/usr/bin/gcloud"
+
+
+def _gcp_instances() -> List[Dict[str, Any]]:
+    cmd = [_gcloud_bin(), "compute", "instances", "list", f"--project={GCP_PROJECT_DEFAULT}", "--format=json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, env=_vm_env())
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="gcloud CLI is not installed on the hub VM")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="gcloud compute instances list timed out")
+    if proc.returncode != 0:
+        detail = _redact_secrets((proc.stderr or proc.stdout or "").strip())[-600:]
+        raise HTTPException(status_code=502, detail=f"gcloud failed: {detail}")
+    try:
+        raw = json.loads(proc.stdout or "[]")
+    except Exception:
+        raise HTTPException(status_code=502, detail="Could not parse gcloud output")
+    out: List[Dict[str, Any]] = []
+    for it in raw if isinstance(raw, list) else []:
+        if not isinstance(it, dict):
+            continue
+        zone_url = str(it.get("zone") or "")
+        zone = zone_url.rsplit("/", 1)[-1] if "/" in zone_url else zone_url
+        nics = it.get("networkInterfaces") or []
+        internal = ""
+        external = ""
+        if nics and isinstance(nics[0], dict):
+            internal = str(nics[0].get("networkIP") or "")
+            acs = nics[0].get("accessConfigs") or []
+            if acs and isinstance(acs[0], dict):
+                external = str(acs[0].get("natIP") or "")
+        name = str(it.get("name") or "")
+        out.append({
+            "name": name,
+            "zone": zone or GCP_ZONE_DEFAULT,
+            "status": str(it.get("status") or ""),
+            "machine_type": str(it.get("machineType") or "").rsplit("/", 1)[-1],
+            "internal_ip": internal,
+            "external_ip": external,
+            "creation_timestamp": str(it.get("creationTimestamp") or ""),
+            "self": name == GCP_INSTANCE_DEFAULT,
+        })
+    out.sort(key=lambda x: (not x.get("self"), str(x.get("name") or "")))
+    return out
+
+
+def _gcp_do_action(name: Any, action: Any, zone: Any = "") -> Dict[str, Any]:
+    action = str(action or "").strip().lower()
+    name = str(name or "").strip()
+    if action not in ("start", "stop", "reset", "suspend", "resume"):
+        raise ValueError("action must be one of: start, stop, reset, suspend, resume")
+    if not re.match(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$", name):
+        raise ValueError("Invalid instance name")
+    if name == GCP_INSTANCE_DEFAULT and action in ("stop", "reset", "suspend"):
+        raise ValueError(f"Refusing to {action} {name}: it hosts this hub, so the phone would lose connection. Manage that VM from the Google Cloud console.")
+    zone = str(zone or "").strip() or GCP_ZONE_DEFAULT
+    if not re.match(r"^[a-z]+-[a-z]+[0-9]+(-[a-z])?$", zone):
+        raise ValueError("Invalid zone")
+    base_cmd = [_gcloud_bin(), "compute", "instances", action, name, f"--zone={zone}", f"--project={GCP_PROJECT_DEFAULT}", "--quiet"]
+    try:
+        proc = subprocess.run(base_cmd + ["--async", "--format=json"], capture_output=True, text=True, timeout=60, env=_vm_env())
+        if proc.returncode != 0 and "async" in (proc.stderr or "").lower():
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=180, env=_vm_env())
+    except FileNotFoundError:
+        raise RuntimeError("gcloud CLI is not installed on the hub VM")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("gcloud timed out")
+    if proc.returncode != 0:
+        detail = _redact_secrets((proc.stderr or proc.stdout or "").strip())[-600:]
+        raise RuntimeError(f"gcloud {action} failed: {detail}")
+    op_name = ""
+    try:
+        op = json.loads(proc.stdout or "{}")
+        if isinstance(op, dict):
+            op_name = str(op.get("name") or "")
+    except Exception:
+        pass
+    return {"ok": True, "name": name, "action": action, "zone": zone, "operation": op_name, "message": f"{action} requested for {name} ({zone})"}
+
+
+@app.get("/api/gcp/status")
+def gcp_status():
+    instances = _gcp_instances()
+    return {
+        "ok": True,
+        "project": GCP_PROJECT_DEFAULT,
+        "zone": GCP_ZONE_DEFAULT,
+        "default_instance": GCP_INSTANCE_DEFAULT,
+        "instances": instances,
+    }
+
+
+@app.post("/api/gcp/instance/action")
+def gcp_instance_action(req: GcpActionRequest):
+    try:
+        return _gcp_do_action(req.name, req.action, req.zone or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+# ----------------------------------------------------------------------------
+# Custom projects: scaffold new Android / fullstack web apps, build signed
+# release APKs on the VM and deploy Node web apps as systemd services.
+# ----------------------------------------------------------------------------
+
+_iso_fmt = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _now_iso() -> str:
+    return time.strftime(_iso_fmt, time.gmtime())
+
+
+_projects_lock = threading.RLock()
+_builds_lock = threading.RLock()
+_BUILDS: Dict[str, Dict[str, Any]] = {}
+
+_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,38}[a-z0-9]$")
+_PKG_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+_RESERVED_SLUGS = BUILTIN_REPOS | {"zero-pc-hub"}
+
+
+def _load_projects() -> Dict[str, Dict[str, Any]]:
+    try:
+        if PROJECTS_FILE.exists():
+            data = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if isinstance(v, dict)}
+    except Exception as exc:
+        log.warning("projects.json unreadable: %s", exc)
+    return {}
+
+
+def _save_projects(data: Dict[str, Dict[str, Any]]) -> None:
+    tmp = PROJECTS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(PROJECTS_FILE)
+
+
+def _all_known_repos() -> set:
+    return set(_RESERVED_SLUGS) | set(_load_projects().keys())
+
+
+def _clean_text(raw: Any, fallback: str = "", limit: int = 120) -> str:
+    t = re.sub(r"\s+", " ", str(raw or "")).strip()
+    t = re.sub(r"[\"'`\\<>&]", "", t)
+    t = "".join(ch for ch in t if ch.isprintable())
+    return (t or fallback)[:limit]
+
+
+def _xml_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;")
+
+
+def _template_files(template: str, replacements: Dict[str, str], path_replacements: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    root = TEMPLATES_DIR / template
+    if not root.exists():
+        raise ValueError(f"Template '{template}' is missing on the hub VM")
+    path_repl = path_replacements or {}
+    out: List[Dict[str, Any]] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel.startswith(".") and rel != ".gitignore":
+            continue
+        if "__pycache__" in rel:
+            continue
+        for k, v in path_repl.items():
+            rel = rel.replace(k, v)
+        if p.suffix.lower() in (".jar", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".ttf"):
+            out.append({"path": rel, "content": base64.b64encode(p.read_bytes()).decode("ascii"), "encoding": "base64"})
+            continue
+        text = p.read_text(encoding="utf-8")
+        for k, v in replacements.items():
+            text = text.replace(k, v)
+        out.append({"path": rel, "content": text})
+    if not out:
+        raise ValueError(f"Template '{template}' is empty")
+    return out
+
+
+def _ensure_keystore(slug: str) -> Dict[str, str]:
+    """Create (or load) the per-project release keystore, stored outside git."""
+    KEYSTORE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(KEYSTORE_DIR, 0o700)
+    except Exception:
+        pass
+    jks = KEYSTORE_DIR / f"{slug}.jks"
+    envf = KEYSTORE_DIR / f"{slug}.env"
+    if jks.exists() and envf.exists():
+        vals: Dict[str, str] = {}
+        for line in envf.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+        if vals.get("RELEASE_KEYSTORE_PATH"):
+            return vals
+    password = secrets.token_urlsafe(18)
+    alias = (re.sub(r"[^a-zA-Z0-9]", "", slug) or "app")[:16]
+    keytool = shutil.which("keytool") or "keytool"
+    proc = subprocess.run(
+        [
+            keytool, "-genkeypair", "-keystore", str(jks), "-alias", alias,
+            "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+            "-storepass", password, "-keypass", password,
+            "-dname", f"CN=Zero-PC {slug}, O=Zero-PC, C=IN",
+        ],
+        capture_output=True, text=True, timeout=60, env=_vm_env(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("keytool failed: " + _redact_secrets((proc.stderr or proc.stdout or "").strip())[-400:])
+    try:
+        os.chmod(jks, 0o600)
+    except Exception:
+        pass
+    vals = {
+        "RELEASE_KEYSTORE_PATH": str(jks),
+        "RELEASE_STORE_PASSWORD": password,
+        "RELEASE_KEY_ALIAS": alias,
+        "RELEASE_KEY_PASSWORD": password,
+    }
+    envf.write_text("\n".join(f"{k}={v}" for k, v in vals.items()) + "\n", encoding="utf-8")
+    try:
+        os.chmod(envf, 0o600)
+    except Exception:
+        pass
+    return vals
+
+
+def _git_env() -> Dict[str, str]:
+    env = _vm_env()
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    askpass = PROJECTS_DIR / ".git-askpass.sh"
+    script = '#!/bin/sh\ncase "$1" in\n  *Username*) echo "x-access-token" ;;\n  *) echo "$GITHUB_TOKEN" ;;\nesac\n'
+    if not askpass.exists() or askpass.read_text(encoding="utf-8", errors="replace") != script:
+        askpass.write_text(script, encoding="utf-8")
+        os.chmod(askpass, 0o700)
+    env["GIT_ASKPASS"] = str(askpass)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_head(workdir: Path) -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(workdir), capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _git_sync(slug: str) -> Path:
+    """Clone or hard-reset ~/projects/<slug> to origin/main without persisting tokens."""
+    if not GITHUB_TOKEN:
+        raise RuntimeError("GitHub token is not configured on the hub")
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    workdir = PROJECTS_DIR / slug
+    env = _git_env()
+    url = f"https://github.com/{GITHUB_OWNER}/{slug}.git"
+    if (workdir / ".git").exists():
+        steps = (
+            ["git", "fetch", "origin", "main"],
+            ["git", "reset", "--hard", "origin/main"],
+            ["git", "clean", "-fd", "-e", ".gradle"],
+        )
+        for args in steps:
+            r = subprocess.run(args, cwd=str(workdir), env=env, capture_output=True, text=True, timeout=240)
+            if r.returncode != 0:
+                raise RuntimeError(f"{' '.join(args)} failed: " + _redact_secrets((r.stderr or r.stdout or "").strip())[-500:])
+    else:
+        if workdir.exists():
+            shutil.rmtree(workdir, ignore_errors=True)
+        r = subprocess.run(["git", "clone", "--branch", "main", "--single-branch", url, str(workdir)], env=env, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("git clone failed: " + _redact_secrets((r.stderr or r.stdout or "").strip())[-500:])
+    return workdir
+
+
+def _build_public(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not state:
+        return None
+    return {k: state.get(k) for k in ("running", "ok", "stage", "started_at", "updated_at", "finished_at", "error", "log_tail", "version_name", "version_code", "result")}
+
+
+def _upload_release_asset(repo: str, apk_path: Path, version_name: str, version_code: int, sha256: str, commit: str, title: str) -> Dict[str, Any]:
+    if not GITHUB_TOKEN:
+        raise RuntimeError("GitHub token is not configured on the hub")
+    base = f"https://api.github.com/repos/{GITHUB_OWNER}/{repo}"
+    body = (
+        f"## What's new in v{version_name}\n\n"
+        f"Built on the Zero-PC hub VM from commit {commit or 'main'}.\n\n"
+        f"version_code: {version_code}\n"
+        f"version_name: {version_name}\n"
+        f"sha256: {sha256}\n"
+        f"commit: {commit}\n"
+        "signing: release keystore (VM project keystore, not debug)\n"
+    )
+    r = github_request("GET", f"{base}/releases/tags/latest-dev", timeout=25)
+    release: Dict[str, Any] = {}
+    if r.status_code == 200:
+        release = r.json() or {}
+        rel_id = release.get("id")
+        patch = github_request("PATCH", f"{base}/releases/{rel_id}", json={"name": f"{title} v{version_name} (build {version_code})", "body": body, "make_latest": "true"}, timeout=25)
+        if patch.status_code != 200:
+            raise RuntimeError(f"GitHub release update failed HTTP {patch.status_code}: {github_error_detail(patch)}")
+        assets = github_request("GET", f"{base}/releases/{rel_id}/assets?per_page=100", timeout=25)
+        if assets.status_code == 200:
+            for a in assets.json() or []:
+                if isinstance(a, dict) and str(a.get("name") or "").lower().endswith(".apk"):
+                    github_request("DELETE", f"{base}/releases/assets/{a.get('id')}", timeout=25)
+    elif r.status_code == 404:
+        cr = github_request("POST", f"{base}/releases", json={
+            "tag_name": "latest-dev", "target_commitish": "main",
+            "name": f"{title} v{version_name} (build {version_code})",
+            "body": body, "draft": False, "prerelease": False, "make_latest": "true",
+        }, timeout=25)
+        if cr.status_code != 201:
+            raise RuntimeError(f"GitHub release create failed HTTP {cr.status_code}: {github_error_detail(cr)}")
+        release = cr.json() or {}
+        rel_id = release.get("id")
+    else:
+        raise RuntimeError(f"GitHub release lookup failed HTTP {r.status_code}: {github_error_detail(r)}")
+    upload_url = f"https://uploads.github.com/repos/{GITHUB_OWNER}/{repo}/releases/{rel_id}/assets?name={quote(apk_path.name)}"
+    headers = {**github_headers(), "Content-Type": "application/vnd.android.package-archive"}
+    try:
+        with open(apk_path, "rb") as fh:
+            up = http().post(upload_url, headers=headers, data=fh, timeout=180)
+    except Exception as exc:
+        raise RuntimeError(f"APK upload failed: {exc}")
+    if up.status_code not in (200, 201):
+        raise RuntimeError(f"APK upload failed HTTP {up.status_code}: {error_text(up)}")
+    data = up.json() or {}
+    return {
+        "name": data.get("name") or apk_path.name,
+        "size": data.get("size") or apk_path.stat().st_size,
+        "download_url": data.get("browser_download_url") or "",
+        "release_url": release.get("html_url") or f"https://github.com/{GITHUB_OWNER}/{repo}/releases/tag/latest-dev",
+    }
+
+
+def _android_build_worker(slug: str) -> None:
+    logs: List[str] = []
+
+    def setstate(**kw: Any) -> None:
+        with _builds_lock:
+            if slug in _BUILDS:
+                _BUILDS[slug].update(kw)
+                _BUILDS[slug]["updated_at"] = _now_iso()
+
+    def logline(msg: str) -> None:
+        logs.append(str(msg))
+        with _builds_lock:
+            if slug in _BUILDS:
+                _BUILDS[slug]["log_tail"] = _redact_secrets("\n".join(logs))[-3500:]
+                _BUILDS[slug]["updated_at"] = _now_iso()
+
+    try:
+        setstate(stage="preparing")
+        with _projects_lock:
+            entry = dict(_load_projects().get(slug) or {})
+        if not entry:
+            raise RuntimeError(f"Unknown project: {slug}")
+        if entry.get("type") != "android":
+            raise RuntimeError(f"{slug} is not an Android project")
+        title = entry.get("title") or slug
+        logline(f"Preparing release keystore for {slug}…")
+        keystore_env = _ensure_keystore(slug)
+        logline("Syncing repository from GitHub…")
+        workdir = _git_sync(slug)
+        gradlew = workdir / "gradlew"
+        if not gradlew.exists():
+            raise RuntimeError("gradlew is missing from the repository")
+        os.chmod(gradlew, 0o755)
+        gradle_file = workdir / "app" / "build.gradle.kts"
+        gtext = gradle_file.read_text(encoding="utf-8", errors="replace") if gradle_file.exists() else ""
+        m_code = re.search(r"versionCode\s*=\s*(\d+)", gtext)
+        version_code = int(m_code.group(1)) if m_code else 1
+        m_name = re.search(r'versionName\s*=\s*"([^"]+)"', gtext)
+        version_name = m_name.group(1) if m_name else "1.0.0"
+        commit = _git_head(workdir)
+        setstate(stage="building", version_code=version_code, version_name=version_name, commit=commit)
+        logline(f"Building {title} v{version_name} (build {version_code}) with Gradle…")
+        env = _vm_env()
+        env.update({k: v for k, v in keystore_env.items() if k.startswith("RELEASE_")})
+        proc = subprocess.run(
+            [str(gradlew), "assembleRelease", "--no-daemon", "--console=plain"],
+            cwd=str(workdir), env=env, capture_output=True, text=True, timeout=1500,
+        )
+        out_tail = _redact_secrets((proc.stdout or "")[-2500:] + ("\n" + (proc.stderr or "")[-1500:] if (proc.stderr or "").strip() else ""))
+        if proc.returncode != 0:
+            logline(out_tail)
+            raise RuntimeError(f"Gradle build failed (exit {proc.returncode}). Last output:\n{out_tail[-1200:]}")
+        rel_dir = workdir / "app" / "build" / "outputs" / "apk" / "release"
+        apks = sorted(rel_dir.glob("*.apk")) if rel_dir.exists() else []
+        apk = next((a for a in apks if a.name == "app-release.apk"), apks[0] if apks else None)
+        if apk is None:
+            logline(out_tail)
+            raise RuntimeError("Build finished but no APK was found in app/build/outputs/apk/release/")
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        size = apk.stat().st_size
+        logline(f"Built {apk.name} · {size} bytes · sha256 {digest[:16]}…")
+        setstate(stage="uploading")
+        logline("Uploading APK to GitHub release latest-dev…")
+        asset = _upload_release_asset(slug, apk, version_name, version_code, digest, commit, title)
+        built_at = _now_iso()
+        result = {
+            "ok": True, "name": slug, "version_name": version_name, "version_code": version_code,
+            "sha256": digest, "size": size, "commit": commit, "built_at": built_at,
+            "download_url": asset.get("download_url") or "", "asset_name": asset.get("name") or apk.name,
+            "release_url": asset.get("release_url") or "",
+        }
+        with _projects_lock:
+            projects = _load_projects()
+            if slug in projects:
+                projects[slug]["latest_build"] = result
+                projects[slug]["updated_at"] = built_at
+                _save_projects(projects)
+        logline(f"Release ready: {result['download_url']}")
+        setstate(running=False, ok=True, stage="done", finished_at=built_at, error="", result=result)
+    except Exception as exc:
+        msg = _redact_secrets(str(exc))
+        logline("ERROR: " + msg[-1500:])
+        setstate(running=False, ok=False, stage="failed", finished_at=_now_iso(), error=msg[:2500])
+        log.warning("Android build failed for %s: %s", slug, msg[:400])
+
+
+def _start_android_build(slug: str) -> Dict[str, Any]:
+    with _builds_lock:
+        cur = _BUILDS.get(slug)
+        if cur and cur.get("running"):
+            return _build_public(cur) or {}
+        _BUILDS[slug] = {
+            "running": True, "ok": False, "stage": "queued",
+            "started_at": _now_iso(), "updated_at": _now_iso(), "finished_at": "",
+            "error": "", "log_tail": "Build queued…", "result": None,
+        }
+    t = threading.Thread(target=_android_build_worker, args=(slug,), name=f"apk-build-{slug}", daemon=True)
+    t.start()
+    with _builds_lock:
+        return _build_public(_BUILDS.get(slug)) or {}
+
+
+def _deploy_web_project(slug: str) -> Dict[str, Any]:
+    with _projects_lock:
+        entry = dict(_load_projects().get(slug) or {})
+    if not entry:
+        raise ValueError(f"Unknown project '{slug}'")
+    if entry.get("type") != "web":
+        raise ValueError(f"Project '{slug}' is not a web project")
+    port = int(entry.get("port") or 0)
+    if port < 1024:
+        raise ValueError("Web project has no assigned port")
+    workdir = _git_sync(slug)
+    if not (workdir / "server.js").exists():
+        raise ValueError("server.js is missing at the repo root — custom web projects must start with `node server.js`")
+    env = _vm_env()
+    pkg: Dict[str, Any] = {}
+    pkg_file = workdir / "package.json"
+    if pkg_file.exists():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+        except Exception:
+            pkg = {}
+    deps = pkg.get("dependencies") if isinstance(pkg, dict) else None
+    scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+    if isinstance(deps, dict) and deps:
+        r = subprocess.run(["npm", "install", "--omit=dev", "--no-audit", "--no-fund"], cwd=str(workdir), env=env, capture_output=True, text=True, timeout=420)
+        if r.returncode != 0:
+            raise ValueError("npm install failed: " + _redact_secrets((r.stderr or r.stdout or "").strip())[-600:])
+    if isinstance(scripts, dict) and scripts.get("build"):
+        r = subprocess.run(["npm", "run", "build"], cwd=str(workdir), env=env, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise ValueError("npm run build failed: " + _redact_secrets((r.stderr or r.stdout or "").strip())[-600:])
+    service = entry.get("service") or f"zeropc-web-{slug}"
+    user = getpass.getuser()
+    unit = (
+        "[Unit]\n"
+        f"Description=Zero-PC web project {slug}\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={user}\n"
+        f"WorkingDirectory={workdir}\n"
+        f"Environment=HOST={TAILSCALE_IP}\n"
+        f"Environment=PORT={port}\n"
+        "Environment=NODE_ENV=production\n"
+        f"Environment=HOME={Path.home()}\n"
+        "ExecStart=/usr/bin/env node server.js\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    tmp = PROJECTS_DIR / f".{service}.service"
+    tmp.write_text(unit, encoding="utf-8")
+    cmd = (
+        f"sudo -n install -m 644 {shlex.quote(str(tmp))} /etc/systemd/system/{service}.service"
+        f" && rm -f {shlex.quote(str(tmp))}"
+        " && sudo -n systemctl daemon-reload"
+        f" && sudo -n systemctl enable {service} >/dev/null 2>&1"
+        f" && sudo -n systemctl restart {service}"
+    )
+    res = _vm_run(cmd, timeout=90, env=env)
+    if not res.get("ok"):
+        raise ValueError("Could not start web service: " + str(res.get("output") or "")[-600:])
+    active = _systemd_active(service)
+    url = f"http://{TAILSCALE_IP}:{port}/"
+    http_status = 0
+    try:
+        hr = http().get(url, timeout=4)
+        http_status = hr.status_code
+    except Exception:
+        http_status = 0
+    note = "Deployed live on the VM."
+    if active != "active":
+        note = f"Service is {active}. Check logs: sudo -n journalctl -u {service} -n 50 --no-pager"
+    return {
+        "ok": True, "name": slug, "url": url, "port": port, "service": service,
+        "active": active, "http_status": http_status, "commit": _git_head(workdir), "note": note,
+    }
+
+
+def _stop_web_project(slug: str) -> Dict[str, Any]:
+    with _projects_lock:
+        entry = dict(_load_projects().get(slug) or {})
+    if not entry:
+        raise ValueError(f"Unknown project '{slug}'")
+    if entry.get("type") != "web":
+        raise ValueError(f"Project '{slug}' is not a web project")
+    service = entry.get("service") or f"zeropc-web-{slug}"
+    res = _vm_run(f"sudo -n systemctl disable --now {shlex.quote(service)}", timeout=30)
+    active = _systemd_active(service)
+    out = {"ok": bool(res.get("ok")), "name": slug, "service": service, "active": active, "url": f"http://{TAILSCALE_IP}:{entry.get('port')}/"}
+    if not res.get("ok"):
+        out["error"] = str(res.get("output") or "systemctl failed")[-400:]
+    return out
+
+
+def _get_project_or_404(slug: str) -> Dict[str, Any]:
+    with _projects_lock:
+        entry = _load_projects().get(slug)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"Unknown project '{slug}'. Use list_projects to see existing projects.")
+    return dict(entry)
+
+
+def _project_public(entry: Dict[str, Any], include_build: bool = True) -> Dict[str, Any]:
+    slug = str(entry.get("name") or "")
+    ptype = str(entry.get("type") or "android")
+    out: Dict[str, Any] = {
+        "name": slug, "repo": entry.get("repo") or slug, "type": ptype,
+        "title": entry.get("title") or slug, "description": entry.get("description") or "",
+        "created_at": entry.get("created_at") or "", "updated_at": entry.get("updated_at") or "",
+        "repo_url": f"https://github.com/{GITHUB_OWNER}/{slug}",
+    }
+    if ptype == "android":
+        out["package"] = entry.get("package") or ""
+        rel = latest_release(slug)
+        apk = None
+        release_url = f"https://github.com/{GITHUB_OWNER}/{slug}/releases"
+        if isinstance(rel, dict) and not rel.get("error"):
+            release_url = rel.get("html_url") or release_url
+            apks = [a for a in (rel.get("assets") or []) if str(a.get("name", "")).lower().endswith(".apk")]
+            if apks:
+                a = apks[0]
+                apk = {
+                    "name": a.get("name") or "", "size": a.get("size") or 0,
+                    "download_url": a.get("download_url") or "",
+                    "published_at": rel.get("published_at") or "",
+                    "release_url": release_url,
+                }
+        out["apk"] = apk
+        out["release_url"] = release_url
+        out["latest_build"] = entry.get("latest_build") or None
+        if include_build:
+            with _builds_lock:
+                st = _BUILDS.get(slug)
+            out["build"] = _build_public(st)
+    else:
+        port = int(entry.get("port") or 0)
+        service = str(entry.get("service") or f"zeropc-web-{slug}")
+        out["port"] = port
+        out["url"] = f"http://{TAILSCALE_IP}:{port}/" if port else ""
+        out["service"] = service
+        out["service_active"] = _systemd_active(service) == "active"
+    return out
+
+
+def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", package: Any = "") -> Dict[str, Any]:
+    if not GITHUB_TOKEN:
+        raise ValueError("GitHub token is not configured on the hub")
+    slug = str(name or "").strip().lower()
+    if not _SLUG_RE.match(slug):
+        raise ValueError("Project name must be 2-40 characters: lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen (e.g. 'timer-app').")
+    kind = str(ptype or "").strip().lower()
+    if kind in ("android", "android-app", "app"):
+        kind = "android"
+    elif kind in ("web", "web-app", "fullstack", "fullstack-web", "web-fullstack"):
+        kind = "web"
+    else:
+        raise ValueError("type must be 'android' or 'web'")
+    with _projects_lock:
+        projects = _load_projects()
+        if slug in _RESERVED_SLUGS or slug in projects:
+            raise ValueError(f"Project '{slug}' already exists. Pick a different name.")
+    existing = github_request("GET", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"))
+    if existing.status_code == 200:
+        raise ValueError(f"GitHub repo {GITHUB_OWNER}/{slug} already exists. Pick a different name (projects must use a new repo name).")
+    if existing.status_code not in (404,):
+        raise ValueError(f"Could not check GitHub repo name: HTTP {existing.status_code}: {github_error_detail(existing)}")
+    title_clean = _clean_text(title, fallback=slug.replace("-", " ").title(), limit=48)
+    desc_clean = _clean_text(description, fallback=f"{title_clean} - built with Zero-PC", limit=200)
+    cr = github_request("POST", "https://api.github.com/user/repos", json={
+        "name": slug, "description": desc_clean, "private": True, "auto_init": False,
+        "has_issues": True, "has_wiki": False,
+    }, timeout=30)
+    if cr.status_code != 201:
+        raise ValueError(f"GitHub repo creation failed HTTP {cr.status_code}: {github_error_detail(cr)}")
+    seed_content = base64.b64encode(f"# {title_clean}\n\n{desc_clean}\n".encode("utf-8")).decode("ascii")
+    seed = github_request("PUT", _github_api(f"/repos/{GITHUB_OWNER}/{slug}/contents/README.md"), json={
+        "message": "Initial commit", "content": seed_content, "branch": "main",
+    }, timeout=30)
+    if seed.status_code not in (200, 201):
+        raise ValueError(f"GitHub initial commit failed HTTP {seed.status_code}: {github_error_detail(seed)}")
+    entry: Dict[str, Any] = {
+        "name": slug, "repo": slug, "type": kind, "title": title_clean, "description": desc_clean,
+        "created_at": _now_iso(), "updated_at": _now_iso(),
+    }
+    if kind == "android":
+        pkg = str(package or "").strip().lower() or f"com.zeropc.{slug.replace('-', '')}"
+        if not _PKG_RE.match(pkg):
+            raise ValueError(f"Invalid Android package name '{pkg}' (use e.g. com.zeropc.myapp)")
+        entry["package"] = pkg
+        files = _template_files(
+            "android-app",
+            {
+                "__PROJECT_NAME__": slug,
+                "__APP_TITLE__": _xml_escape(title_clean),
+                "__PACKAGE__": pkg,
+            },
+            path_replacements={"__PACKAGE_DIR__": pkg.replace(".", "/")},
+        )
+        commit = commit_files_to_repo(slug, files, f"Scaffold {title_clean} Android app (Zero-PC hub)")
+        entry["scaffold_commit"] = commit.get("commit") or ""
+    else:
+        web_projects = [p for p in projects.values() if p.get("type") == "web"]
+        next_port = max([int(p.get("port") or 0) for p in web_projects] + [WEB_PROJECT_PORT_START - 1]) + 1
+        entry["port"] = next_port
+        entry["service"] = f"zeropc-web-{slug}"
+        files = _template_files("web-fullstack", {
+            "__PROJECT_NAME__": slug,
+            "__APP_TITLE__": title_clean,
+            "__APP_DESCRIPTION__": desc_clean,
+        })
+        commit = commit_files_to_repo(slug, files, f"Scaffold {title_clean} fullstack web app (Zero-PC hub)")
+        entry["scaffold_commit"] = commit.get("commit") or ""
+    with _projects_lock:
+        projects = _load_projects()
+        projects[slug] = entry
+        _save_projects(projects)
+    invalidate_status_cache()
+    return entry
+
+
+@app.get("/api/projects")
+def api_projects():
+    with _projects_lock:
+        projects = _load_projects()
+    out: List[Dict[str, Any]] = []
+    for slug in sorted(projects.keys()):
+        try:
+            out.append(_project_public(projects[slug]))
+        except Exception as exc:
+            out.append({**(projects.get(slug) or {}), "name": slug, "error": _redact_secrets(str(exc))})
+    return {"ok": True, "projects": out}
+
+
+@app.post("/api/projects/create")
+def api_projects_create(req: ProjectCreateRequest):
+    try:
+        entry = _create_project(req.name, req.title, req.type, req.description or "", req.package or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=_redact_secrets(f"{type(exc).__name__}: {exc}"))
+    return {"ok": True, "project": _project_public(entry)}
+
+
+@app.post("/api/projects/build")
+def api_projects_build(req: ProjectNameRequest):
+    slug = str(req.name or "").strip()
+    entry = _get_project_or_404(slug)
+    if entry.get("type") != "android":
+        raise HTTPException(status_code=400, detail=f"Project '{slug}' is not an Android project")
+    state = _start_android_build(slug)
+    return {"ok": True, "name": slug, "build": state, "project": _project_public(entry)}
+
+
+@app.get("/api/projects/build/status")
+def api_projects_build_status(name: str):
+    slug = str(name or "").strip()
+    entry = _get_project_or_404(slug)
+    with _builds_lock:
+        state = _build_public(_BUILDS.get(slug))
+    return {"ok": True, "name": slug, "build": state, "project": _project_public(entry)}
+
+
+@app.post("/api/projects/web/deploy")
+def api_projects_web_deploy(req: ProjectNameRequest):
+    slug = str(req.name or "").strip()
+    _get_project_or_404(slug)
+    try:
+        return _deploy_web_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=_redact_secrets(f"{type(exc).__name__}: {exc}"))
+
+
+@app.post("/api/projects/web/stop")
+def api_projects_web_stop(req: ProjectNameRequest):
+    slug = str(req.name or "").strip()
+    _get_project_or_404(slug)
+    try:
+        return _stop_web_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ----------------------------------------------------------------------------
 # Dev agent: chat that can inspect GitHub, commit files, trigger builds and
 # read build/release status on the user's VM hub.
 # ----------------------------------------------------------------------------
 
-DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "6"))
+DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "10"))
 DEV_AGENT_TOOL_RESULT_LIMIT = 6000
 
 
 def dev_system_prompt() -> str:
     today = time.strftime("%Y-%m-%d")
     return (
-        "You are Zero-PC, an AI engineering agent inside the user's Zero-PC Controller Android app.\n"
-        f"Today is {today}. You are connected to the user's GitHub account ({GITHUB_OWNER}) and to the Zero-PC hub running on their headless GCP VM "
-        f"(Tailscale {TAILSCALE_IP}:8000).\n\n"
-        "GitHub repositories you can work with:\n"
-        f"- {GITHUB_REPO_APP}: Android app 'target-android-app' (PoojaMic, package com.poojamic.app). "
-        "Any push to main runs .github/workflows/build.yml (./gradlew assembleDebug) and publishes app-debug.apk to its 'latest-dev' release.\n"
-        f"- {GITHUB_REPO_CONTROLLER}: Android app 'zero-pc-app' (Zero-PC Controller, package com.zeropc.app). "
-        "Push/CI builds a release-signed app-release.apk to its 'latest-dev' release.\n"
-        f"- {GITHUB_REPO_WEB}: the live website (index.html) served by the hub at /site/; a push deploys it to the VM.\n\n"
-        "You have tools to inspect the VM hub status, list/read files, list commits, write or delete files (write_files creates one commit on main), "
-        "trigger GitHub Actions workflows, and read build/release status including APK download links. "
-        "Always use tools to check real facts instead of guessing. When the user wants to develop or change an Android app: read the relevant files first, "
-        "make complete working edits, commit them, make sure a build is triggered, then check the build/release status. Builds take about 2-4 minutes, "
-        "so if one is still running tell the user to check the Build tab or ask you again for the result and APK link. "
-        "When the user asks to download or test an app on their phone, give them the exact APK link from the latest release and tell them to open it on the phone. "
-        "Never reveal tokens or secrets. Keep answers concise and practical: say exactly what you changed, what is building, and what the user should do next."
+        "You are Zero-PC, a powerful AI engineering agent inside the user's Zero-PC Controller Android app.\n"
+        f"Today is {today}. You are connected to the user's GitHub account ({GITHUB_OWNER}) and to the Zero-PC hub running on their GCP VM "
+        f"({GCP_INSTANCE_DEFAULT}, project {GCP_PROJECT_DEFAULT}, zone {GCP_ZONE_DEFAULT}, Tailscale {TAILSCALE_IP}:8000).\n\n"
+        "VM POWER (run_vm_command): the VM is an e2-standard-4 (4 vCPU / 16 GB, Debian 12) and you can run any non-interactive bash command on it "
+        "as the hub user (sudo -n works passwordless for apt/systemctl). Installed tooling: git, GitHub CLI (gh), Node.js 22 + npm, OpenJDK 17, "
+        "Android SDK (platforms=android-34, build-tools=34.0.0) at ~/android-sdk, Gradle via each project's wrapper, Docker, gcloud CLI "
+        "(Compute admin via the VM service account), python3, jq, ripgrep, sqlite3, curl, zip/unzip, build-essential. Hub dir: ~/zero-pc-hub, "
+        "website dir: ~/web-dashboard, custom projects: ~/projects/<name>.\n"
+        "Hard limits on the shell: never read or print .env files, API keys, tokens, keystores or gcloud credentials (hub tools handle secrets). "
+        "Never stop/restart the hub service zero-pc-hub, never kill the hub process, never reboot/shutdown the VM (that cuts off the phone). "
+        "Do not run destructive disk commands. Use `sudo -n` for apt/systemctl. Long package installs are fine with timeout_seconds up to 300.\n\n"
+        "BUILT-IN REPOS (GitHub Actions CI):\n"
+        f"- {GITHUB_REPO_APP}: Android app 'target-android-app' (PoojaMic, com.poojamic.app). Pushing to main runs build.yml (debug APK -> latest-dev release).\n"
+        f"- {GITHUB_REPO_CONTROLLER}: Android app 'zero-pc-app' (Zero-PC Controller, com.zeropc.app). Pushing to main runs build.yml (release-signed APK -> latest-dev release).\n"
+        f"- {GITHUB_REPO_WEB}: the live single-page website (index.html) served at /site/; pushing deploys it to the VM. The Studio tab also deploys it.\n\n"
+        "CUSTOM PROJECTS (created by you from chat, built/deployed ON THE VM):\n"
+        "- list_projects: see every custom project, build state, APK link or live URL.\n"
+        "- create_project(name, title, type='android'|'web', description, package?): creates a new private GitHub repo under the user's account from a template and registers it here. "
+        "Android template = Jetpack Compose app (Kotlin, AGP 8.4, compileSdk 34, package com.zeropc.<name> unless given, MainActivity.kt is the UI). "
+        "Web template = zero-dependency Node fullstack app (server.js + public/ index.html/styles.css/app.js + JSON file storage, API /api/items).\n"
+        "- build_project(name): starts an Android RELEASE build on the VM with the project's own release keystore (~/.android-keystores, never in git) and uploads app-release.apk "
+        "to the repo's latest-dev GitHub release. It runs in the background (first build can take 2-5 min, later builds ~1 min). Poll get_project_build(name) to check progress; "
+        "the result includes the APK download_url. If it is still running after a couple of checks, tell the user the exact status and ask them to say 'check the build' shortly.\n"
+        "- deploy_web_project(name): pulls the repo on the VM, runs npm install/build if needed, (re)starts the systemd service zeropc-web-<name> bound to the Tailscale IP and returns the live URL "
+        "(http://" + TAILSCALE_IP + ":<port>/). stop_web_project(name) stops it.\n"
+        "- Edits to custom projects: read_file(repo='<name>', path) then write_files(repo='<name>', message, files), then build_project or deploy_web_project again. "
+        "Bump versionCode and versionName in app/build.gradle.kts when releasing Android updates; add release notes if useful. "
+        "For Android always rebuild via build_project. For web, keep `node server.js` as the entrypoint and listen on process.env.HOST/PORT (the template already does).\n\n"
+        "GCP RESOURCES: gcp_list_instances and gcp_instance_action(name, action=start|stop|reset|suspend|resume) manage Compute Engine VMs in the project "
+        f"({GCP_PROJECT_DEFAULT}, default zone {GCP_ZONE_DEFAULT}). The hub's own VM {GCP_INSTANCE_DEFAULT} cannot be stopped/reset from here. "
+        "The user can also do all of this from the app's Cloud tab.\n\n"
+        "TOOLS SUMMARY: get_vm_status, tailscale_status, run_vm_command, list_files, read_file, list_commits, write_files, delete_file, trigger_workflow, "
+        "get_build_status, list_projects, create_project, build_project, get_project_build, deploy_web_project, stop_web_project, gcp_list_instances, gcp_instance_action.\n\n"
+        "HOW TO HANDLE TYPICAL REQUESTS:\n"
+        "- 'Create an Android app <idea> and give me the APK': 1) create_project(type='android', name=..., title=..., description=...) "
+        "2) read the generated MainActivity.kt/build.gradle.kts if you need to customize, edit with write_files (full file content), "
+        "3) build_project(name) 4) get_project_build(name) until done or still running 5) when done give the user the APK download_url and tell them to tap it on the phone (opens in browser, then install). "
+        "For a quick demo app the template itself is already buildable — customize it when the user asked for specific features.\n"
+        "- 'Create a fullstack web app <idea> and deploy it': create_project(type='web', ...), optionally customize server.js/public files via write_files, "
+        "deploy_web_project(name), then give the user the live URL (http://" + TAILSCALE_IP + ":<port>/) and mention it is managed from the Build tab.\n"
+        "- 'Build/change PoojaMic or Zero-PC Controller': read files, write_files, the push triggers CI automatically; use trigger_workflow if needed, then get_build_status.\n"
+        "- 'Manage the VM / install something / check disk or services': run_vm_command or get_vm_status.\n\n"
+        "Always use tools to check real facts instead of guessing. Never reveal tokens or secrets. Keep answers concise and practical: say exactly what you did, what is building/running, and what the user should do next."
     )
 
 
@@ -1476,9 +2465,9 @@ def _github_repo_name(raw: Any) -> str:
         name = name.split("/", 1)[1]
     elif "/" in name:
         name = name.split("/", 1)[1]
-    allowed = {GITHUB_REPO_APP, GITHUB_REPO_WEB, GITHUB_REPO_CONTROLLER}
+    allowed = _all_known_repos()
     if name not in allowed:
-        raise ValueError(f"Unknown repo '{raw}'. Allowed repos: {', '.join(sorted(allowed))}")
+        raise ValueError(f"Unknown repo '{raw}'. Known repos: {', '.join(sorted(allowed))}. Create a new project with create_project first.")
     return name
 
 
@@ -1532,14 +2521,15 @@ def commit_files_to_repo(repo: str, files: List[Dict[str, str]], message: str) -
     tree_entries: List[Dict[str, Any]] = []
     for f in files:
         path = _clean_repo_path(f.get("path"), for_write=True)
-        blob = github_request(
-            "POST", _github_api(f"{base}/git/blobs"),
-            json={"content": f.get("content", ""), "encoding": "utf-8"},
-        )
+        if f.get("encoding") == "base64":
+            blob_payload = {"content": f.get("content", ""), "encoding": "base64"}
+        else:
+            blob_payload = {"content": f.get("content", ""), "encoding": "utf-8"}
+        blob = github_request("POST", _github_api(f"{base}/git/blobs"), json=blob_payload)
         if blob.status_code not in (200, 201):
             raise HTTPException(status_code=502, detail=f"GitHub blob create failed HTTP {blob.status_code}: {github_error_detail(blob)}")
         tree_entries.append({
-            "path": path, "mode": "100644", "type": "blob",
+            "path": path, "mode": "100755" if path == "gradlew" else "100644", "type": "blob",
             "sha": (blob.json() or {}).get("sha"),
         })
 
@@ -1563,6 +2553,10 @@ def commit_files_to_repo(repo: str, files: List[Dict[str, str]], message: str) -
     if upd.status_code != 200:
         raise HTTPException(status_code=502, detail=f"GitHub ref update failed HTTP {upd.status_code}: {github_error_detail(upd)}")
     invalidate_status_cache()
+    if repo in BUILTIN_REPOS:
+        note = "Committed to main. CI (GitHub Actions) will build/deploy automatically."
+    else:
+        note = "Committed to main. Custom projects do not use GitHub Actions: run build_project (Android) or deploy_web_project (web) to publish."
     return {
         "ok": True,
         "repo": repo,
@@ -1570,7 +2564,7 @@ def commit_files_to_repo(repo: str, files: List[Dict[str, str]], message: str) -
         "commit_sha": new_commit,
         "files": [_clean_repo_path(f.get("path"), for_write=True) for f in files],
         "url": f"https://github.com/{GITHUB_OWNER}/{repo}/commit/{new_commit}",
-        "note": "Committed to main. CI (GitHub Actions) will build/deploy automatically.",
+        "note": note,
     }
 
 
@@ -1654,6 +2648,8 @@ def _tool_get_vm_status() -> Dict[str, Any]:
             "app": _slim_release(gs.get("release")),
             "controller": _slim_release(gs.get("controller_release")),
         },
+        "vm": _vm_quick_stats(),
+        "projects": sorted(_load_projects().keys()),
     }
 
 
@@ -1842,12 +2838,115 @@ def _tool_get_build_status(repo: Any = "all") -> Dict[str, Any]:
     return out
 
 
+def _tool_list_projects() -> Dict[str, Any]:
+    with _projects_lock:
+        projects = _load_projects()
+    out: List[Dict[str, Any]] = []
+    for slug in sorted(projects.keys()):
+        try:
+            p = _project_public(projects[slug])
+            if isinstance(p.get("build"), dict):
+                p["build"] = {k: p["build"].get(k) for k in ("running", "ok", "stage", "error", "version_name", "version_code", "result")}
+            out.append(p)
+        except Exception as exc:
+            out.append({"name": slug, "error": _redact_secrets(str(exc))})
+    return {"ok": True, "count": len(out), "projects": out}
+
+
+def _tool_create_project(name: Any, title: Any = "", ptype: Any = "android", description: Any = "", package: Any = "") -> Dict[str, Any]:
+    entry = _create_project(name, title, ptype, description or "", package or "")
+    out: Dict[str, Any] = {"ok": True, "project": _project_public(entry, include_build=False)}
+    if entry.get("type") == "android":
+        out["next_step"] = "Optionally customize files with read_file/write_files, then call build_project(name) and poll get_project_build(name) for the APK link."
+    else:
+        out["next_step"] = "Optionally customize files with read_file/write_files, then call deploy_web_project(name) to publish it live on the Tailscale IP."
+    return out
+
+
+def _tool_build_project(name: Any) -> Dict[str, Any]:
+    slug = str(name or "").strip()
+    with _projects_lock:
+        entry = _load_projects().get(slug)
+    if not entry:
+        raise ValueError(f"Unknown project '{slug}'. Use list_projects first.")
+    if entry.get("type") != "android":
+        raise ValueError(f"Project '{slug}' is a web project — use deploy_web_project instead.")
+    state = _start_android_build(slug)
+    return {
+        "ok": True,
+        "name": slug,
+        "build": state,
+        "message": "Build is running in the background on the VM — poll get_project_build(name) for the APK link." if state.get("running") else "Build finished.",
+    }
+
+
+def _tool_get_project_build(name: Any) -> Dict[str, Any]:
+    slug = str(name or "").strip()
+    with _projects_lock:
+        entry = _load_projects().get(slug)
+    if not entry:
+        raise ValueError(f"Unknown project '{slug}'. Use list_projects first.")
+    if entry.get("type") != "android":
+        raise ValueError(f"Project '{slug}' is a web project — use deploy_web_project / list_projects instead.")
+    with _builds_lock:
+        state = _build_public(_BUILDS.get(slug))
+    rel = latest_release(slug)
+    apk = None
+    if isinstance(rel, dict) and not rel.get("error"):
+        apks = [a for a in (rel.get("assets") or []) if str(a.get("name", "")).lower().endswith(".apk")]
+        if apks:
+            apk = {
+                "name": apks[0].get("name"), "size": apks[0].get("size"),
+                "download_url": apks[0].get("download_url"),
+                "release_url": rel.get("html_url") or "",
+            }
+    out: Dict[str, Any] = {
+        "ok": True, "name": slug, "title": entry.get("title") or slug,
+        "repo_url": f"https://github.com/{GITHUB_OWNER}/{slug}",
+        "build": state, "apk": apk, "latest_build": entry.get("latest_build") or None,
+    }
+    if state and state.get("running"):
+        out["message"] = f"Build is still running (stage: {state.get('stage')}). It usually takes 1-5 minutes; check again shortly."
+    elif state and state.get("ok") is False:
+        out["message"] = "Build failed: " + str(state.get("error") or "")
+    elif apk:
+        out["message"] = "APK is ready — give the user apk.download_url to open in the phone browser."
+    else:
+        out["message"] = "No build has been run yet — call build_project(name) first."
+    return out
+
+
+def _tool_deploy_web_project(name: Any) -> Dict[str, Any]:
+    return _deploy_web_project(str(name or "").strip())
+
+
+def _tool_stop_web_project(name: Any) -> Dict[str, Any]:
+    return _stop_web_project(str(name or "").strip())
+
+
+def _tool_gcp_list_instances() -> Dict[str, Any]:
+    try:
+        instances = _gcp_instances()
+    except HTTPException as exc:
+        return {"ok": False, "error": str(exc.detail)}
+    return {"ok": True, "project": GCP_PROJECT_DEFAULT, "zone": GCP_ZONE_DEFAULT, "self_instance": GCP_INSTANCE_DEFAULT, "instances": instances}
+
+
+def _tool_gcp_instance_action(name: Any, action: Any, zone: Any = "") -> Dict[str, Any]:
+    try:
+        return _gcp_do_action(name, action, zone or "")
+    except (ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def run_dev_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     try:
         if name == "get_vm_status":
             return _tool_get_vm_status()
         if name == "tailscale_status":
             return _tool_tailscale_status()
+        if name == "run_vm_command":
+            return _tool_run_vm_command(args.get("command"), args.get("timeout_seconds") or 60, args.get("cwd") or "")
         if name == "list_files":
             return _tool_list_files(args.get("repo"), args.get("path") or "")
         if name == "read_file":
@@ -1862,6 +2961,22 @@ def run_dev_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             return _tool_trigger_workflow(args.get("repo"), args.get("workflow") or "build.yml")
         if name == "get_build_status":
             return _tool_get_build_status(args.get("repo") or "all")
+        if name == "list_projects":
+            return _tool_list_projects()
+        if name == "create_project":
+            return _tool_create_project(args.get("name"), args.get("title") or "", args.get("type") or "android", args.get("description") or "", args.get("package") or "")
+        if name == "build_project":
+            return _tool_build_project(args.get("name"))
+        if name == "get_project_build":
+            return _tool_get_project_build(args.get("name"))
+        if name == "deploy_web_project":
+            return _tool_deploy_web_project(args.get("name"))
+        if name == "stop_web_project":
+            return _tool_stop_web_project(args.get("name"))
+        if name == "gcp_list_instances":
+            return _tool_gcp_list_instances()
+        if name == "gcp_instance_action":
+            return _tool_gcp_instance_action(args.get("name"), args.get("action"), args.get("zone") or "")
         return {"ok": False, "error": f"Unknown tool: {name}"}
     except HTTPException as exc:
         return {"ok": False, "error": str(exc.detail)}
@@ -1888,7 +3003,7 @@ _REPO_VALUES = [GITHUB_REPO_APP, GITHUB_REPO_CONTROLLER, GITHUB_REPO_WEB]
 _REPO_PROP = {
     "type": "string",
     "enum": _REPO_VALUES,
-    "description": "Repository name: target-android-app (Android app), zero-pc-app (controller app), or web-dashboard (website).",
+    "description": "Repository name: target-android-app (PoojaMic Android app), zero-pc-app (Zero-PC Controller), web-dashboard (website), or a custom project repo created with create_project (check list_projects).",
 }
 
 DEV_TOOLS: List[Dict[str, Any]] = [
@@ -1959,6 +3074,72 @@ DEV_TOOLS: List[Dict[str, Any]] = [
         "Check Tailscale networking on the VM: peer visibility (is the phone nikhils-s25 reachable?), Tailscale IPs, and connection state. Use this to diagnose hub connection drops from the phone.",
         {},
     ),
+    _fn_tool(
+        "run_vm_command",
+        "Run a non-interactive bash command on the hub VM (4 vCPU / 16 GB Debian 12) as the hub user. sudo -n works. Use it to inspect or manage the VM (disk/RAM/processes/logs/systemd), install packages with apt, run CLI tools (node, npm, java, git, gh, gcloud, docker, python3, jq, rg, sqlite3), or run scripts. Returns exit_code and output (tail). Never read .env/keystores/secrets; never stop/restart zero-pc-hub or reboot the VM. For long package installs set timeout_seconds up to 300.",
+        {
+            "command": {"type": "string", "description": "Bash command to run on the VM."},
+            "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (5-300, default 60)."},
+            "cwd": {"type": "string", "description": "Optional working directory inside the home folder (e.g. ~/projects/my-app or 'projects/my-app')."},
+        },
+        ["command"],
+    ),
+    _fn_tool(
+        "list_projects",
+        "List custom projects created from chat (Android apps and fullstack web apps): type, repo, build state, latest APK download link or live web URL, and whether the web service is running.",
+        {},
+    ),
+    _fn_tool(
+        "create_project",
+        "Create a brand-new project: a private GitHub repo under the user's account scaffolded from a template and registered on the hub. type='android' creates a Jetpack Compose Android app (template already compiles; customize MainActivity.kt etc. then build_project); type='web' creates a zero-dependency Node fullstack web app (server.js + public/ + JSON API, deploy with deploy_web_project). Names must be new lowercase slugs like 'timer-app'.",
+        {
+            "name": {"type": "string", "description": "New repo/project slug: lowercase letters, digits, hyphens (2-40 chars), e.g. 'notes-app'."},
+            "title": {"type": "string", "description": "Human-readable app title, e.g. 'Notes App'."},
+            "type": {"type": "string", "enum": ["android", "web"], "description": "'android' for an Android app or 'web' for a fullstack web app."},
+            "description": {"type": "string", "description": "Short description of what the app does."},
+            "package": {"type": "string", "description": "Android only: applicationId/package, e.g. com.zeropc.notesapp (optional, defaults to com.zeropc.<name>)."},
+        },
+        ["name", "type"],
+    ),
+    _fn_tool(
+        "build_project",
+        "Start a signed RELEASE APK build of a custom Android project ON THE VM (Gradle + Android SDK 34 + the project's private release keystore). Runs in the background and uploads app-release.apk to the repo's latest-dev GitHub release. Poll get_project_build(name) for the result and APK download URL.",
+        {"name": {"type": "string", "description": "Custom Android project name."}},
+        ["name"],
+    ),
+    _fn_tool(
+        "get_project_build",
+        "Check a custom Android project's VM build state and latest release APK. Returns build.stage/running/error/log_tail and apk.download_url when ready.",
+        {"name": {"type": "string", "description": "Custom Android project name."}},
+        ["name"],
+    ),
+    _fn_tool(
+        "deploy_web_project",
+        "Deploy/restart a custom fullstack web project live on the VM: pulls the latest main from GitHub, runs npm install/build if defined, writes and restarts systemd service zeropc-web-<name> bound to the Tailscale IP, and returns the live URL (http://" + TAILSCALE_IP + ":<port>/).",
+        {"name": {"type": "string", "description": "Custom web project name."}},
+        ["name"],
+    ),
+    _fn_tool(
+        "stop_web_project",
+        "Stop and disable the systemd service of a custom fullstack web project.",
+        {"name": {"type": "string", "description": "Custom web project name."}},
+        ["name"],
+    ),
+    _fn_tool(
+        "gcp_list_instances",
+        "List Compute Engine VM instances in the GCP project (name, zone, status, machine type, internal/external IPs, whether it hosts this hub).",
+        {},
+    ),
+    _fn_tool(
+        "gcp_instance_action",
+        "Manage a GCP Compute Engine VM: start, stop, reset, suspend or resume an instance. Cannot stop/reset the hub's own VM.",
+        {
+            "name": {"type": "string", "description": "Instance name, e.g. zero-pc-orchestrator."},
+            "action": {"type": "string", "enum": ["start", "stop", "reset", "suspend", "resume"], "description": "Action to perform."},
+            "zone": {"type": "string", "description": "Optional zone (defaults to " + GCP_ZONE_DEFAULT + ")."},
+        },
+        ["name", "action"],
+    ),
 ]
 
 
@@ -1988,10 +3169,12 @@ def _normalize_tool_calls(raw_calls: Any) -> List[Dict[str, Any]]:
 
 def _summarize_tool_args(args: Dict[str, Any]) -> str:
     bits: List[str] = []
-    for key in ("repo", "path", "workflow", "message"):
+    for key in ("repo", "name", "type", "title", "path", "workflow", "action", "zone", "message"):
         val = args.get(key)
         if val:
             bits.append(f"{key}={str(val)[:80]}")
+    if args.get("command"):
+        bits.append("$ " + str(args.get("command"))[:120])
     files = args.get("files")
     if isinstance(files, list) and files:
         bits.append("files=" + ", ".join(str(f.get("path")) for f in files[:6] if isinstance(f, dict)))
@@ -2040,6 +3223,40 @@ def _summarize_tool_result(tool: str, result: Any) -> str:
         ip = result.get("tailscale_ip") or "?"
         phone = result.get("checks", {}).get("phone_peer_visible", False)
         return f"Tailscale IP={ip} · phone peer visible={phone}"
+    if tool == "run_vm_command":
+        code = result.get("exit_code")
+        out = str(result.get("output") or "").strip()
+        lines = [line for line in out.splitlines() if line.strip()]
+        last = lines[-1] if lines else ""
+        return f"exit {code} · {last[:140]}"
+    if tool == "list_projects":
+        projs = result.get("projects") or []
+        return f"{len(projs)} project(s): " + ", ".join(f"{p.get('name')} ({p.get('type')})" for p in projs[:8])
+    if tool == "create_project":
+        p = result.get("project") or {}
+        return f"created {p.get('name')} [{p.get('type')}] · repo {p.get('repo')} · {str(p.get('description') or '')[:60]}"
+    if tool == "build_project":
+        b = result.get("build") or {}
+        return f"{result.get('name')}: {b.get('stage') or 'started'} (running={b.get('running')})"
+    if tool == "get_project_build":
+        b = result.get("build") or {}
+        apk = result.get("apk") or {}
+        if b.get("running"):
+            return f"{result.get('name')}: {b.get('stage') or 'running'}…"
+        if b and b.get("ok") is False:
+            return f"{result.get('name')}: failed — {str(b.get('error') or '')[:140]}"
+        if apk:
+            return f"{result.get('name')}: APK ready · {apk.get('name')} · {apk.get('download_url')}"
+        return f"{result.get('name')}: no build yet"
+    if tool == "deploy_web_project":
+        return f"{result.get('name')}: {result.get('url')} · service={result.get('active')} · HTTP {result.get('http_status')}"
+    if tool == "stop_web_project":
+        return f"{result.get('name')}: stopped ({result.get('active')})"
+    if tool == "gcp_list_instances":
+        insts = result.get("instances") or []
+        return f"{len(insts)} instance(s): " + ", ".join(f"{i.get('name')}={i.get('status')}" for i in insts[:8])
+    if tool == "gcp_instance_action":
+        return f"{result.get('action')} {result.get('name')} ({result.get('zone')}) requested"
     return json.dumps(result, ensure_ascii=False)[:180]
 
 
@@ -2114,7 +3331,7 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
             break
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
         for tc in tool_calls:
-            if tool_call_count >= 16:
+            if tool_call_count >= 24:
                 break
             tool_call_count += 1
             name = tc["function"]["name"]

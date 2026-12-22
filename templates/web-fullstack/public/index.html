@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__APP_TITLE__</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <p class="eyebrow">Fullstack app · built on Zero-PC hub</p>
+      <h1>__APP_TITLE__</h1>
+      <p class="lede">__APP_DESCRIPTION__</p>
+    </header>
+
+    <section class="card" aria-labelledby="list-title">
+      <div class="card-head">
+        <h2 id="list-title">Shared list</h2>
+        <span id="status" class="status" role="status">Loading…</span>
+      </div>
+
+      <form id="add-form" class="add-form" autocomplete="off">
+        <input id="item-input" name="text" type="text" maxlength="200" placeholder="Add something to your list…" aria-label="New item" required />
+        <button type="submit">Add</button>
+      </form>
+
+      <ul id="items" class="items" aria-live="polite"></ul>
+      <p id="empty" class="empty" hidden>No items yet — add your first one above.</p>
+    </section>
+
+    <footer class="footer">
+      <span>API: <code>GET/POST /api/items</code> · <code>GET /api/health</code></span>
+      <a href="/api/health" target="_blank" rel="noreferrer">Health check</a>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
