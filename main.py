@@ -2266,7 +2266,8 @@ def _project_public(entry: Dict[str, Any], include_build: bool = True) -> Dict[s
 def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", package: Any = "") -> Dict[str, Any]:
     if not GITHUB_TOKEN:
         raise ValueError("GitHub token is not configured on the hub")
-    slug = str(name or "").strip().lower()
+    raw_name = str(name or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_name).strip("-")
     if not _SLUG_RE.match(slug):
         raise ValueError("Project name must be 2-40 characters: lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen (e.g. 'timer-app').")
     kind = str(ptype or "").strip().lower()
@@ -2315,7 +2316,14 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
         commit_message = f"Scaffold {title_clean} fullstack web app (Zero-PC hub)"
     existing = github_request("GET", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"))
     if existing.status_code == 200:
-        raise ValueError(f"GitHub repo {GITHUB_OWNER}/{slug} already exists. Pick a different name (projects must use a new repo name).")
+        suggestion = ""
+        for i in range(2, 6):
+            alt = f"{slug}-{i}"
+            alt_r = github_request("GET", _github_api(f"/repos/{GITHUB_OWNER}/{alt}"))
+            if alt_r.status_code == 404:
+                suggestion = f" Try '{alt}'."
+                break
+        raise ValueError(f"GitHub repo {GITHUB_OWNER}/{slug} already exists. Pick a different name (projects must use a new repo name).{suggestion}")
     if existing.status_code not in (404,):
         raise ValueError(f"Could not check GitHub repo name: HTTP {existing.status_code}: {github_error_detail(existing)}")
     cr = github_request("POST", "https://api.github.com/user/repos", json={
@@ -2462,6 +2470,9 @@ def dev_system_prompt() -> str:
         "TOOLS SUMMARY: get_vm_status, tailscale_status, run_vm_command, list_files, read_file, list_commits, write_files, delete_file, trigger_workflow, "
         "get_build_status, list_projects, create_project, build_project, get_project_build, deploy_web_project, stop_web_project, gcp_list_instances, gcp_instance_action.\n\n"
         "HOW TO HANDLE TYPICAL REQUESTS:\n"
+        "- IMPORTANT: when the user asks you to create/make/build a NEW app, project or website, call create_project as your FIRST action. "
+        "Do not ask clarifying questions: derive a lowercase slug from the name, pick a sensible title/description, and choose android or web. "
+        "Only say an app was created if create_project actually returned ok. If the name is taken, use the suggested name and retry.\n"
         "- 'Create an Android app <idea> and give me the APK': 1) create_project(type='android', name=..., title=..., description=...) "
         "2) read the generated MainActivity.kt/build.gradle.kts if you need to customize, edit with write_files (full file content), "
         "3) build_project(name) 4) get_project_build(name) until done or still running 5) when done give the user the APK download_url and tell them to tap it on the phone (opens in browser, then install). "
@@ -3299,15 +3310,45 @@ def _strip_tool_markup(text: Any) -> str:
     return out.strip()
 
 
+_CREATE_INTENT_RE = re.compile(
+    r"\b(create|make|build|scaffold|generate|start)\b[^.!?\n]{0,80}\b(app|application|project|website|site)\b",
+    re.IGNORECASE,
+)
+_CREATE_NUDGE = (
+    "ACTION REQUIRED: The user asked you to create a new app/project. Do not ask clarifying questions and do not keep exploring. "
+    "Call create_project NOW with a valid new lowercase slug (letters, digits, hyphens), a human title, type 'android' or 'web', "
+    "and a short description. If a previous create_project failed, read the error, pick a different slug/type, and retry. "
+    "After it succeeds, continue with build_project or deploy_web_project if the user asked for that."
+)
+
+
+def _looks_like_create_request(history: List[Dict[str, Any]]) -> bool:
+    recent = [str(m.get("content") or "") for m in history if m.get("role") == "user"][-3:]
+    blob = " ".join(recent)[-800:]
+    if not blob:
+        return False
+    if re.search(r"\b(update|change|fix|edit|modify|remove|delete|stop|rebuild)\b", blob, re.IGNORECASE):
+        return False
+    return bool(_CREATE_INTENT_RE.search(blob))
+
+
 def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float = 0.7, max_tokens: int = 2048, effort: Optional[str] = None) -> Dict[str, Any]:
     messages: List[Dict[str, Any]] = [{"role": "system", "content": dev_system_prompt()}]
-    for m in history:
+    recent = list(history[-12:])
+    while recent and recent[0].get("role") != "user":
+        recent.pop(0)
+    if not recent:
+        recent = list(history[-2:])
+    for m in recent:
         role = m.get("role")
         content = m.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
             messages.append({"role": role, "content": content})
     if len(messages) == 1:
         raise HTTPException(status_code=400, detail="No messages provided")
+
+    creation_request = _looks_like_create_request(history)
+    creation_nudged = False
 
     steps: List[Dict[str, Any]] = []
     reasoning_parts: List[str] = []
@@ -3328,6 +3369,10 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 pass
 
     for step in range(DEV_AGENT_MAX_STEPS + 1):
+        create_ok = any(s.get("tool") == "create_project" and s.get("ok") for s in steps)
+        if creation_request and tools_available and not creation_nudged and step > 0 and not create_ok:
+            messages.append({"role": "system", "content": _CREATE_NUDGE})
+            creation_nudged = True
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -3366,6 +3411,12 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
         tool_calls = _normalize_tool_calls(msg.get("tool_calls"))
         finish_reason = choice.get("finish_reason")
         if not tool_calls or not tools_available or step >= DEV_AGENT_MAX_STEPS:
+            if (not tool_calls and tools_available and creation_request and not creation_nudged
+                    and step < DEV_AGENT_MAX_STEPS and not create_ok):
+                messages.append({"role": "assistant", "content": content or "(thinking)"})
+                messages.append({"role": "system", "content": _CREATE_NUDGE})
+                creation_nudged = True
+                continue
             final_content = content or ""
             break
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
@@ -3389,6 +3440,12 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 parsed = {}
             result = run_dev_tool(name, parsed)
             ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+            log.info(
+                "agent tool %s ok=%s | %s | %s",
+                name, ok,
+                _redact_secrets(_summarize_tool_args(parsed))[:200],
+                _redact_secrets(_summarize_tool_result(name, result))[:260],
+            )
             steps.append({
                 "tool": name,
                 "ok": ok,
