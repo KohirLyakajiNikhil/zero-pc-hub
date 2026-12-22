@@ -2275,25 +2275,8 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
         projects = _load_projects()
         if slug in _RESERVED_SLUGS or slug in projects:
             raise ValueError(f"Project '{slug}' already exists. Pick a different name.")
-    existing = github_request("GET", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"))
-    if existing.status_code == 200:
-        raise ValueError(f"GitHub repo {GITHUB_OWNER}/{slug} already exists. Pick a different name (projects must use a new repo name).")
-    if existing.status_code not in (404,):
-        raise ValueError(f"Could not check GitHub repo name: HTTP {existing.status_code}: {github_error_detail(existing)}")
     title_clean = _clean_text(title, fallback=slug.replace("-", " ").title(), limit=48)
     desc_clean = _clean_text(description, fallback=f"{title_clean} - built with Zero-PC", limit=200)
-    cr = github_request("POST", "https://api.github.com/user/repos", json={
-        "name": slug, "description": desc_clean, "private": False, "auto_init": False,
-        "has_issues": True, "has_wiki": False,
-    }, timeout=30)
-    if cr.status_code != 201:
-        raise ValueError(f"GitHub repo creation failed HTTP {cr.status_code}: {github_error_detail(cr)}")
-    seed_content = base64.b64encode(f"# {title_clean}\n\n{desc_clean}\n".encode("utf-8")).decode("ascii")
-    seed = github_request("PUT", _github_api(f"/repos/{GITHUB_OWNER}/{slug}/contents/README.md"), json={
-        "message": "Initial commit", "content": seed_content, "branch": "main",
-    }, timeout=30)
-    if seed.status_code not in (200, 201):
-        raise ValueError(f"GitHub initial commit failed HTTP {seed.status_code}: {github_error_detail(seed)}")
     entry: Dict[str, Any] = {
         "name": slug, "repo": slug, "type": kind, "title": title_clean, "description": desc_clean,
         "created_at": _now_iso(), "updated_at": _now_iso(),
@@ -2303,6 +2286,7 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
         if not _PKG_RE.match(pkg):
             raise ValueError(f"Invalid Android package name '{pkg}' (use e.g. com.zeropc.myapp)")
         entry["package"] = pkg
+        # Render the template before touching GitHub so a bad template can't leave a half-created repo.
         files = _template_files(
             "android-app",
             {
@@ -2312,8 +2296,7 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
             },
             path_replacements={"__PACKAGE_DIR__": pkg.replace(".", "/")},
         )
-        commit = commit_files_to_repo(slug, files, f"Scaffold {title_clean} Android app (Zero-PC hub)")
-        entry["scaffold_commit"] = commit.get("commit") or ""
+        commit_message = f"Scaffold {title_clean} Android app (Zero-PC hub)"
     else:
         web_projects = [p for p in projects.values() if p.get("type") == "web"]
         next_port = max([int(p.get("port") or 0) for p in web_projects] + [WEB_PROJECT_PORT_START - 1]) + 1
@@ -2324,8 +2307,34 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
             "__APP_TITLE__": title_clean,
             "__APP_DESCRIPTION__": desc_clean,
         })
-        commit = commit_files_to_repo(slug, files, f"Scaffold {title_clean} fullstack web app (Zero-PC hub)")
-        entry["scaffold_commit"] = commit.get("commit") or ""
+        commit_message = f"Scaffold {title_clean} fullstack web app (Zero-PC hub)"
+    existing = github_request("GET", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"))
+    if existing.status_code == 200:
+        raise ValueError(f"GitHub repo {GITHUB_OWNER}/{slug} already exists. Pick a different name (projects must use a new repo name).")
+    if existing.status_code not in (404,):
+        raise ValueError(f"Could not check GitHub repo name: HTTP {existing.status_code}: {github_error_detail(existing)}")
+    cr = github_request("POST", "https://api.github.com/user/repos", json={
+        "name": slug, "description": desc_clean, "private": False, "auto_init": False,
+        "has_issues": True, "has_wiki": False,
+    }, timeout=30)
+    if cr.status_code != 201:
+        raise ValueError(f"GitHub repo creation failed HTTP {cr.status_code}: {github_error_detail(cr)}")
+    try:
+        seed_content = base64.b64encode(f"# {title_clean}\n\n{desc_clean}\n".encode("utf-8")).decode("ascii")
+        seed = github_request("PUT", _github_api(f"/repos/{GITHUB_OWNER}/{slug}/contents/README.md"), json={
+            "message": "Initial commit", "content": seed_content, "branch": "main",
+        }, timeout=30)
+        if seed.status_code not in (200, 201):
+            raise ValueError(f"GitHub initial commit failed HTTP {seed.status_code}: {github_error_detail(seed)}")
+        commit = commit_files_to_repo(slug, files, commit_message, allow_new_repo=True)
+    except Exception:
+        # Roll back the freshly created repo so the same name can be retried cleanly.
+        try:
+            github_request("DELETE", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"), timeout=30)
+        except Exception:
+            pass
+        raise
+    entry["scaffold_commit"] = commit.get("commit") or ""
     with _projects_lock:
         projects = _load_projects()
         projects[slug] = entry
@@ -2499,11 +2508,23 @@ def _clean_repo_path(raw: Any, for_write: bool = False) -> str:
     return "/".join(parts)
 
 
-def commit_files_to_repo(repo: str, files: List[Dict[str, str]], message: str) -> Dict[str, Any]:
-    """Create one atomic commit on main containing all given text files."""
+def commit_files_to_repo(repo: str, files: List[Dict[str, str]], message: str, allow_new_repo: bool = False) -> Dict[str, Any]:
+    """Create one atomic commit on main containing all given text files.
+
+    allow_new_repo is used while scaffolding a brand-new custom project whose
+    slug is not in projects.json yet.
+    """
     if not GITHUB_TOKEN:
         raise HTTPException(status_code=400, detail="GitHub token is not configured on the server. Add it in Settings.")
-    repo = _github_repo_name(repo)
+    if allow_new_repo:
+        candidate = str(repo or "").strip()
+        if "/" in candidate:
+            candidate = candidate.split("/", 1)[1]
+        if not _SLUG_RE.match(candidate):
+            raise ValueError(f"Invalid project name '{repo}'")
+        repo = candidate
+    else:
+        repo = _github_repo_name(repo)
     base = f"/repos/{GITHUB_OWNER}/{repo}"
 
     r = github_request("GET", _github_api(f"{base}/git/ref/heads/main"))
