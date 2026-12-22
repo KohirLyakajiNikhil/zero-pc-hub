@@ -2838,6 +2838,11 @@ def _tool_delete_file(repo: Any, path: Any, message: Any) -> Dict[str, Any]:
 
 def _tool_trigger_workflow(repo: Any, workflow: Any = "build.yml") -> Dict[str, Any]:
     repo = _github_repo_name(repo)
+    if repo not in BUILTIN_REPOS:
+        return {
+            "ok": False,
+            "error": f"Custom project '{repo}' has no GitHub Actions CI. Use build_project(name) for Android or deploy_web_project(name) for web instead.",
+        }
     wf = str(workflow or "").strip()
     if not wf:
         wf = "deploy.yml" if repo == GITHUB_REPO_WEB else "build.yml"
@@ -3028,7 +3033,6 @@ def _fn_tool(name: str, description: str, properties: Dict[str, Any], required: 
 _REPO_VALUES = [GITHUB_REPO_APP, GITHUB_REPO_CONTROLLER, GITHUB_REPO_WEB]
 _REPO_PROP = {
     "type": "string",
-    "enum": _REPO_VALUES,
     "description": "Repository name: target-android-app (PoojaMic Android app), zero-pc-app (Zero-PC Controller), web-dashboard (website), or a custom project repo created with create_project (check list_projects).",
 }
 
@@ -3091,8 +3095,8 @@ DEV_TOOLS: List[Dict[str, Any]] = [
     ),
     _fn_tool(
         "get_build_status",
-        "Get the latest GitHub Actions run and latest release (tag, notes and APK download URLs) for one repo or 'all'.",
-        {"repo": {"type": "string", "enum": _REPO_VALUES + ["all"], "description": "Repo name, or 'all'."}},
+        "Get the latest GitHub Actions run and latest release (tag, notes and APK download URLs) for one repo (built-in or custom project) or 'all' for the built-in repos.",
+        {"repo": {"type": "string", "description": "Repo name, or 'all'."}},
         ["repo"],
     ),
     _fn_tool(
@@ -3358,7 +3362,13 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
         for tc in tool_calls:
             if tool_call_count >= 24:
-                break
+                # Every tool_call needs a matching tool message or the next model call is rejected.
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": json.dumps({"ok": False, "error": "Tool call limit (24) reached for this request. Ask the user to say 'continue' to keep going."}),
+                })
+                continue
             tool_call_count += 1
             name = tc["function"]["name"]
             raw_args = tc["function"]["arguments"]
