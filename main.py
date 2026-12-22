@@ -2283,7 +2283,7 @@ def _create_project(name: Any, title: Any, ptype: Any, description: Any = "", pa
     title_clean = _clean_text(title, fallback=slug.replace("-", " ").title(), limit=48)
     desc_clean = _clean_text(description, fallback=f"{title_clean} - built with Zero-PC", limit=200)
     cr = github_request("POST", "https://api.github.com/user/repos", json={
-        "name": slug, "description": desc_clean, "private": True, "auto_init": False,
+        "name": slug, "description": desc_clean, "private": False, "auto_init": False,
         "has_issues": True, "has_wiki": False,
     }, timeout=30)
     if cr.status_code != 201:
@@ -2430,7 +2430,7 @@ def dev_system_prompt() -> str:
         f"- {GITHUB_REPO_WEB}: the live single-page website (index.html) served at /site/; pushing deploys it to the VM. The Studio tab also deploys it.\n\n"
         "CUSTOM PROJECTS (created by you from chat, built/deployed ON THE VM):\n"
         "- list_projects: see every custom project, build state, APK link or live URL.\n"
-        "- create_project(name, title, type='android'|'web', description, package?): creates a new private GitHub repo under the user's account from a template and registers it here. "
+        "- create_project(name, title, type='android'|'web', description, package?): creates a new public GitHub repo under the user's account from a template and registers it here (public so APK release download links work in the phone browser without a GitHub login; never put secrets in project code). "
         "Android template = Jetpack Compose app (Kotlin, AGP 8.4, compileSdk 34, package com.zeropc.<name> unless given, MainActivity.kt is the UI). "
         "Web template = zero-dependency Node fullstack app (server.js + public/ index.html/styles.css/app.js + JSON file storage, API /api/items).\n"
         "- build_project(name): starts an Android RELEASE build on the VM with the project's own release keystore (~/.android-keystores, never in git) and uploads app-release.apk "
@@ -3091,7 +3091,7 @@ DEV_TOOLS: List[Dict[str, Any]] = [
     ),
     _fn_tool(
         "create_project",
-        "Create a brand-new project: a private GitHub repo under the user's account scaffolded from a template and registered on the hub. type='android' creates a Jetpack Compose Android app (template already compiles; customize MainActivity.kt etc. then build_project); type='web' creates a zero-dependency Node fullstack web app (server.js + public/ + JSON API, deploy with deploy_web_project). Names must be new lowercase slugs like 'timer-app'.",
+        "Create a brand-new project: a public GitHub repo under the user's account scaffolded from a template and registered on the hub (public so release APK download links work on the phone without a GitHub login). type='android' creates a Jetpack Compose Android app (template already compiles; customize MainActivity.kt etc. then build_project); type='web' creates a zero-dependency Node fullstack web app (server.js + public/ + JSON API, deploy with deploy_web_project). Names must be new lowercase slugs like 'timer-app'.",
         {
             "name": {"type": "string", "description": "New repo/project slug: lowercase letters, digits, hyphens (2-40 chars), e.g. 'notes-app'."},
             "title": {"type": "string", "description": "Human-readable app title, e.g. 'Notes App'."},
