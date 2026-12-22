@@ -5,6 +5,7 @@ import time
 import uuid
 import base64
 import logging
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -1432,6 +1433,12 @@ def github_status(refresh: bool = False):
         return data
 
 
+@app.get("/api/vm/tailscale")
+def vm_tailscale():
+    """Return Tailscale networking status on the VM for connection diagnostics."""
+    return _tool_tailscale_status()
+
+
 # ----------------------------------------------------------------------------
 # Dev agent: chat that can inspect GitHub, commit files, trigger builds and
 # read build/release status on the user's VM hub.
@@ -1650,6 +1657,43 @@ def _tool_get_vm_status() -> Dict[str, Any]:
     }
 
 
+def _tool_tailscale_status() -> Dict[str, Any]:
+    """Assess Tailscale connectivity on the VM: peers, IPs, and exit-node status."""
+    results: Dict[str, Any] = {"ok": True, "tailscale_ip": TAILSCALE_IP, "checks": {}}
+
+    def run_cmd(cmd: List[str]) -> str:
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            return out.stdout.strip() or out.stderr.strip()
+        except FileNotFoundError:
+            return "tailscale command not found on VM"
+        except subprocess.TimeoutExpired:
+            return "tailscale command timed out"
+        except Exception as exc:
+            return f"error: {exc}"
+
+    # tailscale status -- lists peers and their connection state
+    status = run_cmd(["tailscale", "status"])
+    results["checks"]["status"] = status
+
+    # tailscale ip -4 -- VM's own Tailscale IPv4
+    results["checks"]["ipv4"] = run_cmd(["tailscale", "ip", "-4"])
+
+    # tailscale ip -6 -- VM's own Tailscale IPv6
+    results["checks"]["ipv6"] = run_cmd(["tailscale", "ip", "-6"])
+
+    # Determine if phone peer is reachable
+    peers_raw = run_cmd(["tailscale", "status"])
+    peers_ok = "nikhils-s25" in peers_raw or "100.70.240.78" in peers_raw
+    results["checks"]["phone_peer_visible"] = peers_ok
+
+    if not peers_ok:
+        results["ok"] = False
+        results["error"] = "Phone peer nikhils-s25 not visible in Tailscale status"
+
+    return results
+
+
 def _tool_list_files(repo: Any, path: Any = "") -> Dict[str, Any]:
     repo = _github_repo_name(repo)
     rel = str(path or "").strip().strip("/")
@@ -1802,6 +1846,8 @@ def run_dev_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     try:
         if name == "get_vm_status":
             return _tool_get_vm_status()
+        if name == "tailscale_status":
+            return _tool_tailscale_status()
         if name == "list_files":
             return _tool_list_files(args.get("repo"), args.get("path") or "")
         if name == "read_file":
@@ -1908,6 +1954,11 @@ DEV_TOOLS: List[Dict[str, Any]] = [
         {"repo": {"type": "string", "enum": _REPO_VALUES + ["all"], "description": "Repo name, or 'all'."}},
         ["repo"],
     ),
+    _fn_tool(
+        "tailscale_status",
+        "Check Tailscale networking on the VM: peer visibility (is the phone nikhils-s25 reachable?), Tailscale IPs, and connection state. Use this to diagnose hub connection drops from the phone.",
+        {},
+    ),
 ]
 
 
@@ -1985,6 +2036,10 @@ def _summarize_tool_result(tool: str, result: Any) -> str:
             apk = ", ".join(str(a.get("name")) for a in (rel.get("apk_assets") or []))
             parts.append(f"{r}: run={run.get('status', '?')}/{run.get('conclusion') or '…'} release={rel.get('tag') or 'none'} apk={apk or 'none'}")
         return "; ".join(parts)[:420]
+    if tool == "tailscale_status":
+        ip = result.get("tailscale_ip") or "?"
+        phone = result.get("checks", {}).get("phone_peer_visible", False)
+        return f"Tailscale IP={ip} · phone peer visible={phone}"
     return json.dumps(result, ensure_ascii=False)[:180]
 
 
