@@ -81,7 +81,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.8"
+HUB_VERSION = "3.9"
 
 # GCP project defaults (the VM runs with a service account that has
 # roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
@@ -1408,8 +1408,13 @@ def _agent_job_worker(
             return
 
         base_history = list(history)
+        last_user_goal = next(
+            (str(m.get("content") or "") for m in reversed(base_history) if m.get("role") == "user"),
+            "",
+        )[:1500]
         result: Dict[str, Any] = {}
-        for _round in range(5):
+        auto_continues = 0
+        for _round in range(10):
             result = run_dev_agent(
                 model, base_history, temperature, max_tokens, effort=effort,
                 job_hooks={"on_step": on_step, "drain_inbox": drain_inbox},
@@ -1422,10 +1427,28 @@ def _agent_job_worker(
                 if leftover:
                     j["inbox"] = []
                     j["updated_at"] = _now_iso()
-                else:
-                    accumulated = list(j.get("steps") or [])
+                accumulated = list(j.get("steps") or [])
+            needs_continue = bool(result.get("needs_continue"))
+            should_auto_continue = (
+                needs_continue
+                and auto_continues < DEV_AGENT_MAX_AUTO_CONTINUES
+                and (time.time() - started) < DEV_AGENT_JOB_TIME_BUDGET
+            )
+            if not leftover and not should_auto_continue:
+                with _AGENT_JOBS_LOCK:
+                    j = _AGENT_JOBS.get(job_id)
+                    if j is None:
+                        return
                     if accumulated:
                         result["steps"] = accumulated
+                    if needs_continue:
+                        # All automatic continuation budgets are used up: be explicit.
+                        content = str(result.get("content") or "").replace(
+                            "\n\n(Continuing automatically to finish the remaining work…)", ""
+                        ).rstrip()
+                        result["content"] = (
+                            content + "\n\nStopped after the safety budget — ask me to continue if you want me to keep going."
+                        ).strip()
                     j["status"] = "done"
                     j["result"] = result
                     j["model"] = result.get("model") or model
@@ -1434,17 +1457,34 @@ def _agent_job_worker(
                     j["finished_ts"] = time.time()
                     j["updated_at"] = j["finished_at"]
                     log.info(
-                        "agent job %s model=%s ok in %.1fs (%d tool steps)",
-                        job_id, model, time.time() - started, len(j.get("steps") or []),
+                        "agent job %s model=%s ok in %.1fs (%d tool steps, %d auto-continues)",
+                        job_id, model, time.time() - started, len(j.get("steps") or []), auto_continues,
                     )
                     return
-            # A follow-up instruction arrived just as the agent finished: run another
-            # round with the previous answer + the new instruction in context.
+            # Run another round: either for a late follow-up instruction and/or
+            # because the agent hit this round's step/time budget.
             answer = str(result.get("content") or "")
             base_history = base_history + ([{"role": "assistant", "content": answer}] if answer.strip() else [])
-            base_history += [{"role": "user", "content": _FOLLOWUP_PREFIX + m} for m in leftover]
+            if leftover:
+                base_history += [{"role": "user", "content": _FOLLOWUP_PREFIX + m} for m in leftover]
+            if should_auto_continue:
+                auto_continues += 1
+                progress_lines = []
+                for s in accumulated[-25:]:
+                    mark = "ok" if s.get("ok") else "FAILED"
+                    progress_lines.append(f"- {s.get('tool')} [{mark}] {str(s.get('summary') or '')[:220]}")
+                progress = "\n".join(progress_lines)
+                base_history.append({
+                    "role": "user",
+                    "content": _AUTO_CONTINUE_PREFIX + last_user_goal + ("\n\nPROGRESS SO FAR:\n" + progress if progress else ""),
+                })
+                log.info(
+                    "agent job %s auto-continue %d/%d after %s (round %d, %d steps total)",
+                    job_id, auto_continues, DEV_AGENT_MAX_AUTO_CONTINUES,
+                    result.get("stop_reason"), _round + 1, len(accumulated),
+                )
         finish_ok(result)
-        log.info("agent job %s model=%s ok in %.1fs (follow-up rounds exhausted)", job_id, model, time.time() - started)
+        log.info("agent job %s model=%s ok in %.1fs (rounds exhausted)", job_id, model, time.time() - started)
     except HTTPException as exc:
         detail = _redact_secrets(str(exc.detail or "Agent request failed"))
         finish_error(detail, http_status=int(exc.status_code or 0))
@@ -2790,7 +2830,12 @@ def api_projects_web_stop(req: ProjectNameRequest):
 # read build/release status on the user's VM hub.
 # ----------------------------------------------------------------------------
 
-DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "20"))
+DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "80"))
+DEV_AGENT_MAX_TOOL_CALLS = int(os.getenv("DEV_AGENT_MAX_TOOL_CALLS", "220"))
+DEV_AGENT_ROUND_TIME_BUDGET = int(os.getenv("DEV_AGENT_ROUND_TIME_BUDGET", "600"))
+DEV_AGENT_JOB_TIME_BUDGET = int(os.getenv("DEV_AGENT_JOB_TIME_BUDGET", "2400"))
+DEV_AGENT_MAX_AUTO_CONTINUES = int(os.getenv("DEV_AGENT_MAX_AUTO_CONTINUES", "3"))
+DEV_AGENT_CONTEXT_CHAR_BUDGET = int(os.getenv("DEV_AGENT_CONTEXT_CHAR_BUDGET", "240000"))
 DEV_AGENT_TOOL_RESULT_LIMIT = 10000
 
 
@@ -2859,6 +2904,9 @@ def dev_system_prompt() -> str:
         "- 'Delete repo/project <name>': call delete_project(name=<exact name>). Do not ask for confirmation if the user already named the repo; the tool protects built-in repos.\n"
         "- The user can send additional messages while you are still working. Each one arrives as a user message marked 'FOLLOW-UP INSTRUCTION FROM USER'. "
         "Treat it as an update to the current task: adapt your plan, apply it before finishing, and mention in your final answer how you handled it.\n\n"
+        "LONG TASKS: You can run long multi-step jobs autonomously (up to " + str(DEV_AGENT_MAX_STEPS) + " steps and " + str(DEV_AGENT_MAX_TOOL_CALLS) + " tool calls per round, "
+        "with automatic continuation into fresh rounds when a round fills up). Never stop halfway to ask the user to say 'continue', and never say you hit a step limit while you can still call tools: "
+        "keep reading, writing, building, fixing and verifying until the app/site is actually complete and you have the final APK/link. Batch independent edits into one write_files call to save steps.\n\n"
         "BUILD ERROR FIXING:\n"
         "When get_project_build finishes with ok=false and an error/compile_errors/log_tail (e.g. a Kotlin compile error):\n"
         "1) Read compile_errors/error carefully — each `e: file:///...MainActivity.kt:LINE:COL Unresolved reference: X` names the exact line and symbol.\n"
@@ -3903,6 +3951,38 @@ def _looks_like_create_request(history: List[Dict[str, Any]]) -> bool:
 
 
 _FOLLOWUP_PREFIX = "FOLLOW-UP INSTRUCTION FROM USER (sent while you were still working — apply it now and continue the task): "
+_AUTO_CONTINUE_PREFIX = (
+    "AUTO-CONTINUE: You reached this round's agent step/time budget while the task is still in progress. "
+    "Do not stop and do not ask the user to say continue. Pick up exactly where you left off and finish the remaining work "
+    "(make the code changes, rebuild, fix any errors, verify the APK/site and give the final links). "
+    "Do not repeat steps that are already completed.\n\nUSER GOAL:\n"
+)
+
+
+def _compact_agent_messages(messages: List[Dict[str, Any]], budget: Optional[int] = None) -> None:
+    """Trim old tool outputs in place so very long agent runs stay inside the model context window."""
+    limit = int(budget if budget is not None else DEV_AGENT_CONTEXT_CHAR_BUDGET)
+    if limit <= 0 or len(messages) <= 12:
+        return
+
+    def total_chars() -> int:
+        return sum(len(str(m.get("content") or "")) for m in messages)
+
+    if total_chars() <= limit:
+        return
+    cutoff = max(1, len(messages) - 10)
+    for m in messages[1:cutoff]:
+        if m.get("role") == "tool":
+            content = str(m.get("content") or "")
+            if len(content) > 500:
+                m["content"] = content[:500] + " … (older tool output trimmed to save context)"
+    if total_chars() <= limit:
+        return
+    for m in messages[1:cutoff]:
+        if m.get("role") in ("assistant", "user"):
+            content = str(m.get("content") or "")
+            if len(content) > 1200:
+                m["content"] = content[:1200] + " … (trimmed)"
 
 
 def run_dev_agent(
@@ -3948,6 +4028,9 @@ def run_dev_agent(
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     tools_available = True
     tool_call_count = 0
+    needs_continue = False
+    stop_reason = "final"
+    run_started = time.time()
 
     def add_usage(u: Any) -> None:
         if not isinstance(u, dict):
@@ -3958,8 +4041,12 @@ def run_dev_agent(
             except Exception:
                 pass
 
-    for step in range(DEV_AGENT_MAX_STEPS + 1):
-        if drain_inbox and step <= DEV_AGENT_MAX_STEPS:
+    for step in range(DEV_AGENT_MAX_STEPS):
+        if time.time() - run_started > DEV_AGENT_ROUND_TIME_BUDGET:
+            stop_reason = "time_budget"
+            needs_continue = True
+            break
+        if drain_inbox:
             try:
                 extra_instructions = drain_inbox() or []
             except Exception:
@@ -3993,9 +4080,10 @@ def run_dev_agent(
             "max_tokens": max_tokens,
             "stream": False,
         }
-        if tools_available and step < DEV_AGENT_MAX_STEPS:
+        if tools_available:
             payload["tools"] = DEV_TOOLS
             payload["tool_choice"] = "auto"
+        _compact_agent_messages(messages)
         try:
             data = dispatch_chat(apply_effort(payload, effort), model, timeout=240)
         except HTTPException as exc:
@@ -4023,16 +4111,16 @@ def run_dev_agent(
             reasoning_parts.append(str(reasoning))
         tool_calls = _normalize_tool_calls(msg.get("tool_calls"))
         finish_reason = choice.get("finish_reason")
-        if not tool_calls or not tools_available or step >= DEV_AGENT_MAX_STEPS:
+        if not tool_calls or not tools_available:
             if (not tool_calls and tools_available and creation_request and not creation_nudged
-                    and step < DEV_AGENT_MAX_STEPS and not create_ok):
+                    and not create_ok):
                 messages.append({"role": "assistant", "content": content or "(thinking)"})
                 messages.append({"role": "system", "content": _CREATE_NUDGE})
                 creation_nudged = True
                 continue
             # The model was about to finish, but the user may have sent a follow-up
             # instruction while it was generating. If so, keep going.
-            if drain_inbox and step < DEV_AGENT_MAX_STEPS:
+            if drain_inbox:
                 try:
                     late_instructions = [str(t).strip() for t in (drain_inbox() or []) if str(t or "").strip()]
                 except Exception:
@@ -4046,12 +4134,12 @@ def run_dev_agent(
             break
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
         for tc in tool_calls:
-            if tool_call_count >= 36:
+            if tool_call_count >= DEV_AGENT_MAX_TOOL_CALLS:
                 # Every tool_call needs a matching tool message or the next model call is rejected.
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": json.dumps({"ok": False, "error": "Tool call limit (36) reached for this request. Ask the user to say 'continue' to keep going."}),
+                    "content": json.dumps({"ok": False, "error": f"Tool call budget ({DEV_AGENT_MAX_TOOL_CALLS}) reached for this round. Wrap up this round; the agent continues automatically if work is still pending."}),
                 })
                 continue
             tool_call_count += 1
@@ -4088,6 +4176,21 @@ def run_dev_agent(
                 result_text = result_text[:DEV_AGENT_TOOL_RESULT_LIMIT] + "… (truncated)"
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_text})
 
+        # Automatic continuation budgets: hand over to the job worker for a fresh
+        # round instead of stopping and asking the user to type "continue".
+        if tool_call_count >= DEV_AGENT_MAX_TOOL_CALLS:
+            stop_reason = "tool_budget"
+            needs_continue = True
+            break
+        if time.time() - run_started > DEV_AGENT_ROUND_TIME_BUDGET:
+            stop_reason = "time_budget"
+            needs_continue = True
+            break
+        if step >= DEV_AGENT_MAX_STEPS - 1:
+            stop_reason = "step_budget"
+            needs_continue = True
+            break
+
     if not final_content.strip():
         if steps:
             done = [s for s in steps if s["ok"]]
@@ -4105,16 +4208,13 @@ def run_dev_agent(
             if any(s.get("tool") == "get_project_build" for s in steps):
                 lines.append("")
                 lines.append("If the Android build is still running, the Build tab tracks it automatically and shows Download APK when it finishes.")
-            if step >= DEV_AGENT_MAX_STEPS:
-                lines.append("")
-                lines.append("Reached the maximum number of agent steps — some work may still be pending.")
-                lines.append("Ask me to continue if you want me to pick up where I left off.")
-            else:
-                lines.append("")
-                lines.append("Ask me to continue if you want the next step.")
             final_content = "\n".join(lines)
+        elif needs_continue:
+            final_content = "Continuing automatically to finish the remaining work…"
         elif not finish_reason:
             finish_reason = "empty"
+    if needs_continue and final_content.strip() and "Continuing automatically" not in final_content:
+        final_content += "\n\n(Continuing automatically to finish the remaining work…)"
     return {
         "ok": True,
         "agent": True,
@@ -4124,6 +4224,8 @@ def run_dev_agent(
         "finish_reason": finish_reason,
         "usage": usage_total if usage_total.get("total_tokens") else None,
         "steps": steps,
+        "needs_continue": needs_continue,
+        "stop_reason": stop_reason,
     }
 
 
