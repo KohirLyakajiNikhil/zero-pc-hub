@@ -2666,7 +2666,7 @@ def api_projects_web_stop(req: ProjectNameRequest):
 # ----------------------------------------------------------------------------
 
 DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "15"))
-DEV_AGENT_TOOL_RESULT_LIMIT = 6000
+DEV_AGENT_TOOL_RESULT_LIMIT = 10000
 
 
 def dev_system_prompt() -> str:
@@ -3253,15 +3253,10 @@ def _tool_list_repos() -> Dict[str, Any]:
             seen.add(name)
             repos.append({
                 "name": name,
-                "full_name": item.get("full_name") or f"{GITHUB_OWNER}/{name}",
                 "private": bool(item.get("private")),
-                "description": item.get("description") or "",
+                "description": str(item.get("description") or "")[:100],
                 "html_url": item.get("html_url") or f"https://github.com/{GITHUB_OWNER}/{name}",
-                "default_branch": item.get("default_branch") or "main",
-                "updated_at": item.get("updated_at") or "",
-                "pushed_at": item.get("pushed_at") or "",
-                "archived": bool(item.get("archived")),
-                "fork": bool(item.get("fork")),
+                "pushed_at": str(item.get("pushed_at") or "")[:10],
             })
         if len(batch) < 100:
             break
@@ -3575,7 +3570,7 @@ DEV_TOOLS: List[Dict[str, Any]] = [
     ),
     _fn_tool(
         "list_repos",
-        "List every GitHub repository under the user's account (name, visibility, description, URL, last push, whether it is a built-in Zero-PC repo, a custom hub project, and whether it can be deleted).",
+        "List every GitHub repository under the user's account (name, visibility, description, URL, last push, whether it is a built-in Zero-PC repo, a custom hub project, and whether it can be deleted). Call it once per request; the result already contains every repo.",
         {},
     ),
     _fn_tool(
