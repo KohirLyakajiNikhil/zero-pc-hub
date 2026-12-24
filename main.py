@@ -81,7 +81,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.10"
+HUB_VERSION = "3.11"
 
 # GCP project defaults (the VM runs with a service account that has
 # roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
@@ -4472,6 +4472,135 @@ WEBSITE_SYSTEM_PROMPT = (
 WEBSITE_GENERATION_TIME_BUDGET = 360  # seconds across all attempts for one request
 WEBSITE_STREAM_IDLE_TIMEOUT = 75      # seconds of silence before a stream is considered stalled
 WEBSITE_CALL_TIME_BUDGET = 220        # seconds for a single model call
+WEBSITE_PATCH_MIN_CHARS = 12000       # edits to larger pages use tiny JSON patches instead of full rewrites
+WEBSITE_PATCH_TIME_BUDGET = 40        # seconds for a patch attempt before falling back to a full rewrite
+
+WEBSITE_PATCH_SYSTEM_PROMPT = (
+    "You are an expert front-end engineer updating an existing single-file website.\n"
+    "Return ONLY a JSON array of edits that transform the current HTML to satisfy the user's request.\n"
+    "Each edit is an object: {\"find\": \"exact text from the current HTML\", \"replace\": \"new text\"}.\n"
+    "Rules:\n"
+    "- \"find\" MUST be an exact substring copied verbatim from the current HTML, including whitespace, case and punctuation, and it must occur exactly once. Prefer a short unique element or line rather than a large block.\n"
+    "- \"replace\" is the exact text that replaces \"find\". Use an empty string to delete.\n"
+    "- Make the smallest set of edits needed. Never rewrite the whole document or unaffected sections.\n"
+    "- To insert a new block, replace a unique nearby closing tag or element with that same tag/element plus the new block.\n"
+    "- Output valid JSON only (escape newlines as \\n and quotes as \\\"). No markdown fences, no explanations."
+)
+
+
+def _extract_json_value(text: str) -> Any:
+    t = (text or "").strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*```\s*$", "", t)
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    for opener in ("[", "{"):
+        idx = t.find(opener)
+        if idx != -1:
+            try:
+                value, _ = json.JSONDecoder().raw_decode(t[idx:])
+                return value
+            except Exception:
+                pass
+    return None
+
+
+def parse_website_patch(raw: str) -> Optional[List[Dict[str, str]]]:
+    """Parse a model's JSON edit list into validated {find, replace} pairs."""
+    value = _extract_json_value(raw)
+    if isinstance(value, dict):
+        value = value.get("edits")
+    if not isinstance(value, list) or not value or len(value) > 30:
+        return None
+    edits: List[Dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        find = item.get("find")
+        replace = item.get("replace")
+        if not isinstance(find, str) or not isinstance(replace, str):
+            return None
+        if not find or len(find) > 20000 or len(replace) > 40000:
+            return None
+        edits.append({"find": find, "replace": replace})
+    return edits
+
+
+def apply_website_patch(html: str, edits: List[Dict[str, str]]) -> Optional[str]:
+    """Apply exact unique edits to the HTML. Returns None if any edit is ambiguous."""
+    updated = html
+    for edit in edits:
+        find = edit["find"]
+        replace = edit["replace"]
+        if updated.count(find) != 1:
+            return None
+        updated = updated.replace(find, replace, 1)
+    if updated == html:
+        return None
+    if html_issues(updated):
+        return None
+    return updated
+
+
+def try_patch_website(
+    model: str,
+    current_html: str,
+    prompt: str,
+    budget: int,
+    effort: Optional[str],
+    total_timeout: float,
+) -> Optional[Dict[str, Any]]:
+    """Fast path for updating a large existing page: ask the model for small exact
+    find/replace edits instead of regenerating the whole document. Returns the
+    generated response dict on success, or None to fall back to a full rewrite."""
+    messages: List[Dict[str, str]] = [
+        {"role": "system", "content": WEBSITE_PATCH_SYSTEM_PROMPT},
+        {"role": "user", "content": "CURRENT HTML:\n\n" + current_html[:60000]},
+        {"role": "user", "content": "REQUIRED CHANGE:\n" + prompt},
+    ]
+    payload = apply_effort({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": budget,
+        "stream": False,
+    }, effort)
+    started = time.time()
+    try:
+        data = dispatch_chat_stream(
+            payload,
+            model,
+            idle_timeout=min(30.0, total_timeout),
+            total_timeout=total_timeout,
+        )
+    except HTTPException as exc:
+        if exc.status_code in (400, 401, 403, 404):
+            raise
+        log.warning("website patch request failed (%s): %s", exc.status_code, str(exc.detail)[:180])
+        return None
+    ex = extract_assistant(data)
+    raw = ex.get("content") or ""
+    if (ex.get("finish_reason") or "") == "length":
+        log.warning("website patch output was truncated; falling back to full rewrite")
+        return None
+    edits = parse_website_patch(raw)
+    if not edits:
+        log.warning("website patch was not valid JSON edits; falling back to full rewrite (raw=%s)", raw[:160].replace("\n", " "))
+        return None
+    updated = apply_website_patch(current_html, edits)
+    if updated is None:
+        log.warning("website patch could not be applied cleanly; falling back to full rewrite")
+        return None
+    log.info(
+        "website patch ok model=%s edits=%d chars=%d->%d in %.1fs",
+        data.get("model") or model, len(edits), len(current_html), len(updated), time.time() - started,
+    )
+    out = dict(data)
+    out["_patched_html"] = updated
+    out["_patch_count"] = len(edits)
+    return out
 
 
 def website_effective_effort(model: str, requested: Optional[str]) -> Optional[str]:
@@ -4524,6 +4653,36 @@ def website_generate(req: WebsiteGenerateRequest):
         "website generate start model=%s budget=%d current_html=%d history=%d effort=%s",
         model, budget, len(current_html), len(req.history or []), effort or "default",
     )
+    # Large existing pages: try tiny find/replace edits first. Rewriting a 50k+
+    # document takes minutes and multiple continuation rounds; a patch usually
+    # finishes in a few seconds and is applied server-side to the exact HTML.
+    patch_data: Optional[Dict[str, Any]] = None
+    if current_html and len(current_html) >= WEBSITE_PATCH_MIN_CHARS:
+        patch_data = try_patch_website(
+            model, current_html, prompt, budget, effort,
+            total_timeout=min(float(WEBSITE_PATCH_TIME_BUDGET), float(WEBSITE_GENERATION_TIME_BUDGET)),
+        )
+        if patch_data is not None:
+            patched_html = str(patch_data["_patched_html"])
+            patch_model = patch_data.get("model") or model
+            patch_reasoning = extract_assistant(patch_data).get("reasoning") or ""
+            log.info(
+                "website generate done model=%s mode=patch edits=%d chars=%d in %.1fs",
+                patch_model, int(patch_data.get("_patch_count") or 0), len(patched_html), time.time() - started,
+            )
+            return {
+                "ok": True,
+                "html": patched_html,
+                "model": patch_model,
+                "finish_reason": "stop",
+                "complete": True,
+                "continuations": 0,
+                "chars": len(patched_html),
+                "issues": [],
+                "mode": "patch",
+                "edits": int(patch_data.get("_patch_count") or 0),
+                "reasoning": (patch_reasoning or "")[:4000],
+            }
     while attempt < 3:
         elapsed = time.time() - started
         remaining = WEBSITE_GENERATION_TIME_BUDGET - elapsed
@@ -4624,6 +4783,7 @@ def website_generate(req: WebsiteGenerateRequest):
         "continuations": continuations,
         "chars": len(html),
         "issues": [],
+        "mode": "rewrite",
         "reasoning": "\n\n".join(p for p in reasoning_parts if p)[:4000],
     }
 
