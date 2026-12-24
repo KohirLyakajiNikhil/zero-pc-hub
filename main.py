@@ -81,7 +81,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.7"
+HUB_VERSION = "3.8"
 
 # GCP project defaults (the VM runs with a service account that has
 # roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
@@ -1034,6 +1034,12 @@ class ChatJobMessageRequest(BaseModel):
     content: str
 
 
+class TerminalRunRequest(BaseModel):
+    command: str
+    session_id: Optional[str] = ""
+    timeout_seconds: int = 60
+
+
 class WebsiteGenerateRequest(BaseModel):
     prompt: str
     model: Optional[str] = None
@@ -1854,6 +1860,119 @@ def _tool_run_vm_command(command: Any, timeout_seconds: Any = 60, cwd: Any = "")
     return res
 
 
+# ----------------------------------------------------------------------------
+# Interactive VM terminal (hub-mediated shell, used by the app's SSH tab)
+# ----------------------------------------------------------------------------
+
+_TERM_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_TERM_LOCK = threading.RLock()
+_TERM_OUTPUT_LIMIT = 12000
+
+
+def _terminal_run(session_id: Any, command: Any, timeout_seconds: Any = 60) -> Dict[str, Any]:
+    cmd = str(command or "").strip()
+    sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(session_id or ""))[:64] or uuid.uuid4().hex[:16]
+    if not cmd:
+        raise ValueError("command is required")
+    if len(cmd) > 3000:
+        raise ValueError("command is too long (max 3000 characters)")
+    for pat, reason in _FORBIDDEN_VM_CMDS:
+        if pat.search(cmd):
+            return {"ok": False, "session_id": sid, "exit_code": 126, "output": reason, "timed_out": False, "blocked": True}
+    try:
+        timeout = max(3, min(int(timeout_seconds or 60), 300))
+    except Exception:
+        timeout = 60
+    now = time.time()
+    with _TERM_LOCK:
+        for k in [k for k, v in _TERM_SESSIONS.items() if now - float(v.get("last_used") or 0) > 7200]:
+            _TERM_SESSIONS.pop(k, None)
+        sess = _TERM_SESSIONS.get(sid)
+        if sess is None:
+            sess = {"cwd": str(Path.home()), "created": now, "last_used": now}
+            _TERM_SESSIONS[sid] = sess
+        cwd = str(sess.get("cwd") or Path.home())
+        if len(_TERM_SESSIONS) > 60:
+            oldest = min(_TERM_SESSIONS.values(), key=lambda v: float(v.get("last_used") or 0))
+            for k, v in list(_TERM_SESSIONS.items()):
+                if v is oldest:
+                    _TERM_SESSIONS.pop(k, None)
+                    break
+        sess["last_used"] = now
+    cwdf = Path("/tmp") / f"zeropc-term-{sid}.cwd"
+    try:
+        cwdf.unlink()
+    except OSError:
+        pass
+    script = (
+        'cd "$ZEROPC_TERM_CWD" 2>/dev/null || cd "$HOME"\n'
+        'eval "$ZEROPC_TERM_CMD"\n'
+        '__zp_ec=$?\n'
+        'pwd > "$ZEROPC_TERM_CWDF" 2>/dev/null\n'
+        'exit $__zp_ec\n'
+    )
+    env = _vm_env(include_secrets=False)
+    env["ZEROPC_TERM_CWD"] = cwd
+    env["ZEROPC_TERM_CMD"] = cmd
+    env["ZEROPC_TERM_CWDF"] = str(cwdf)
+    started = time.time()
+    timed_out = False
+    try:
+        proc = subprocess.run(["bash", "-lc", script], cwd=cwd if os.path.isdir(cwd) else str(Path.home()),
+                              env=env, capture_output=True, text=True, timeout=timeout)
+        code = proc.returncode
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        code = 124
+        def _as_text(v: Any) -> str:
+            if v is None: return ""
+            return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+        stdout = _as_text(exc.stdout)
+        stderr = _as_text(exc.stderr) + f"\nTimed out after {timeout}s"
+    except Exception as exc:
+        return {"ok": False, "session_id": sid, "exit_code": -1, "output": _redact_secrets(f"{type(exc).__name__}: {exc}"),
+                "cwd": cwd, "timed_out": False, "duration_ms": int((time.time() - started) * 1000)}
+    output = _redact_secrets((stdout + (("\n" + stderr) if stderr.strip() else "")).rstrip())
+    truncated = False
+    if len(output) > _TERM_OUTPUT_LIMIT:
+        output = "… (earlier output truncated) …\n" + output[-_TERM_OUTPUT_LIMIT:]
+        truncated = True
+    new_cwd = cwd
+    try:
+        if cwdf.exists():
+            cand = cwdf.read_text(encoding="utf-8", errors="replace").strip()
+            if cand and cand.startswith("/"):
+                new_cwd = cand
+            cwdf.unlink()
+    except Exception:
+        pass
+    with _TERM_LOCK:
+        if sid in _TERM_SESSIONS:
+            _TERM_SESSIONS[sid]["cwd"] = new_cwd
+            _TERM_SESSIONS[sid]["last_used"] = time.time()
+    return {
+        "ok": code == 0,
+        "session_id": sid,
+        "exit_code": code,
+        "output": output,
+        "cwd": new_cwd,
+        "timed_out": timed_out,
+        "truncated": truncated,
+        "duration_ms": int((time.time() - started) * 1000),
+        "command": cmd[:200],
+    }
+
+
+@app.post("/api/terminal/run")
+def api_terminal_run(req: TerminalRunRequest):
+    try:
+        return _terminal_run(req.session_id or "", req.command, req.timeout_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 def _vm_quick_stats() -> Dict[str, Any]:
     stats: Dict[str, Any] = {}
     try:
@@ -2665,7 +2784,7 @@ def api_projects_web_stop(req: ProjectNameRequest):
 # read build/release status on the user's VM hub.
 # ----------------------------------------------------------------------------
 
-DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "15"))
+DEV_AGENT_MAX_STEPS = int(os.getenv("DEV_AGENT_MAX_STEPS", "20"))
 DEV_AGENT_TOOL_RESULT_LIMIT = 10000
 
 
@@ -2693,9 +2812,9 @@ def dev_system_prompt() -> str:
         "Android template = Jetpack Compose app (Kotlin, AGP 8.4, compileSdk 34, package com.zeropc.<name> unless given, MainActivity.kt is the UI). "
         "Web template = zero-dependency Node fullstack app (server.js + public/ index.html/styles.css/app.js + JSON file storage, API /api/items).\n"
         "- build_project(name): starts an Android RELEASE build on the VM with the project's own release keystore (~/.android-keystores, never in git) and uploads app-release.apk "
-        "to the repo's latest-dev GitHub release. It runs in the background (first build can take 2-5 min, later builds ~1 min). Call get_project_build(name) at most twice in a reply; "
-        "if it is still running, STOP polling and tell the user the exact stage, that the Build tab follows the build automatically, and to tap Download APK there (or say 'check the build') when it finishes. "
-        "When done, the result includes the APK download_url.\n"
+        "to the repo's latest-dev GitHub release. It runs in the background (first build can take 2-5 min, later builds ~1 min). Then call get_project_build(name, wait_seconds=120): "
+        "it waits for the build and returns either ok=true with apk.download_url or ok=false with error/compile_errors. If it is still running after waiting, call get_project_build again; "
+        "only tell the user it is still building after 2 waits. When done, the result includes the APK download_url.\n"
         "- deploy_web_project(name): pulls the repo on the VM, runs npm install/build if needed, (re)starts the systemd service zeropc-web-<name> bound to the Tailscale IP and returns the live URL "
         "(http://" + TAILSCALE_IP + ":<port>/). stop_web_project(name) stops it.\n"
         "- Edits to custom projects: read_file(repo='<name>', path) then write_files(repo='<name>', message, files), then build_project or deploy_web_project again. "
@@ -2719,9 +2838,13 @@ def dev_system_prompt() -> str:
         "Do not ask clarifying questions: derive a lowercase slug from the name, pick a sensible title/description, and choose android or web. "
         "Only say an app was created if create_project actually returned ok. If the name is taken, use the suggested name and retry.\n"
         "- 'Create an Android app <idea> and give me the APK': 1) create_project(type='android', name=..., title=..., description=...) "
-        "2) read the generated MainActivity.kt/build.gradle.kts if you need to customize, edit with write_files (full file content), "
-        "3) build_project(name) 4) get_project_build(name) until done or still running 5) when done give the user the APK download_url and tell them to tap it on the phone (opens in browser, then install). "
-        "For a quick demo app the template itself is already buildable — customize it when the user asked for specific features.\n"
+        "2) read the generated MainActivity.kt, customize it with write_files (full file content) when the user asked for specific features "
+        "3) build_project(name) 4) get_project_build(name, wait_seconds=120) which waits for the result 5) if it failed, fix the compile error and rebuild "
+        "(read_file -> write_files -> build_project -> get_project_build) 6) when ok=true give the user the APK download_url and tell them to tap it on the phone (opens in browser, then install). "
+        "For a quick demo app the template itself is already buildable — customize it when the user asked for specific features. "
+        "When writing Kotlin/Compose: prefer a single self-contained MainActivity.kt with @Composable functions and remember/mutableStateOf; use named lambda parameters "
+        "(e.g. `LazyColumn { items(list) { item -> ... } }`), use `forEach { item -> ... }` when the body needs `it` indirectly, and never reference an undefined variable. "
+        "Keep the existing wildcard imports at the top of the file.\n"
         "- 'Create a fullstack web app <idea> and deploy it': create_project(type='web', ...), optionally customize server.js/public files via write_files, "
         "deploy_web_project(name), then give the user the live URL (http://" + TAILSCALE_IP + ":<port>/) and mention it is managed from the Build tab.\n"
         "- 'Build/change PoojaMic or Zero-PC Controller': read files, write_files, the push triggers CI automatically; use trigger_workflow if needed, then get_build_status.\n"
@@ -2731,13 +2854,14 @@ def dev_system_prompt() -> str:
         "- The user can send additional messages while you are still working. Each one arrives as a user message marked 'FOLLOW-UP INSTRUCTION FROM USER'. "
         "Treat it as an update to the current task: adapt your plan, apply it before finishing, and mention in your final answer how you handled it.\n\n"
         "BUILD ERROR FIXING:\n"
-        "When get_project_build returns ok=false with an error/log_tail (e.g. a Kotlin compile error):\n"
-        "1) Read the error from the build result carefully — it names the file and line.\n"
+        "When get_project_build finishes with ok=false and an error/compile_errors/log_tail (e.g. a Kotlin compile error):\n"
+        "1) Read compile_errors/error carefully — each `e: file:///...MainActivity.kt:LINE:COL Unresolved reference: X` names the exact line and symbol.\n"
         "2) read_file that source file from the project repo.\n"
-        "3) write_files the corrected full file content (do not send partial snippets).\n"
+        "3) Fix the exact line(s) and write_files the corrected FULL file content (do not send partial snippets). Then mentally compile: every `it`/lambda parameter, "
+        "state variable, and import you reference must be declared in the file.\n"
         "4) build_project again.\n"
-        "5) get_project_build to verify.\n"
-        "Do not give up after one failed build — fix the error and rebuild. Each fix cycle is 4–5 tool steps, so be efficient and do not repeat calls that already failed.\n\n"
+        "5) get_project_build(name, wait_seconds=120) to verify (it waits for the build to finish).\n"
+        "Do not give up after one failed build — fix the errors and rebuild. Each fix cycle is only 4 tool steps, so be efficient and never repeat a failed call unchanged.\n\n"
         "Always use tools to check real facts instead of guessing. Never reveal tokens or secrets. Keep answers concise and practical: say exactly what you did, what is building/running, and what the user should do next."
     )
 
@@ -3180,7 +3304,7 @@ def _tool_build_project(name: Any) -> Dict[str, Any]:
     }
 
 
-def _tool_get_project_build(name: Any) -> Dict[str, Any]:
+def _tool_get_project_build(name: Any, wait_seconds: Any = 120) -> Dict[str, Any]:
     slug = str(name or "").strip()
     with _projects_lock:
         entry = _load_projects().get(slug)
@@ -3188,8 +3312,17 @@ def _tool_get_project_build(name: Any) -> Dict[str, Any]:
         raise ValueError(f"Unknown project '{slug}'. Use list_projects first.")
     if entry.get("type") != "android":
         raise ValueError(f"Project '{slug}' is a web project — use deploy_web_project / list_projects instead.")
-    with _builds_lock:
-        state = _build_public(_BUILDS.get(slug))
+    try:
+        wait = max(0, min(int(wait_seconds if wait_seconds is not None else 120), 180))
+    except Exception:
+        wait = 120
+    deadline = time.time() + wait
+    while True:
+        with _builds_lock:
+            state = _build_public(_BUILDS.get(slug))
+        if not (state and state.get("running")) or time.time() >= deadline:
+            break
+        time.sleep(2)
     rel = latest_release(slug)
     apk = None
     if isinstance(rel, dict) and not rel.get("error"):
@@ -3206,9 +3339,19 @@ def _tool_get_project_build(name: Any) -> Dict[str, Any]:
         "build": state, "apk": apk, "latest_build": entry.get("latest_build") or None,
     }
     if state and state.get("running"):
-        out["message"] = f"Build is still running (stage: {state.get('stage')}). It usually takes 1-5 minutes; check again shortly."
+        out["message"] = (
+            f"Build is still running (stage: {state.get('stage')}) after waiting {wait}s. "
+            "Call get_project_build(name) again — it waits for the build to finish and returns the APK or compile error."
+        )
     elif state and state.get("ok") is False:
-        out["message"] = "Build failed: " + str(state.get("error") or "")
+        err_text = str(state.get("error") or "")
+        compile_lines = [
+            ln.strip() for ln in err_text.splitlines()
+            if ln.strip().startswith("e: ") or "unresolved reference" in ln.lower() or "compilation error" in ln.lower()
+        ][:14]
+        if compile_lines:
+            out["compile_errors"] = compile_lines
+        out["message"] = "Build failed: " + err_text
     elif apk:
         out["message"] = "APK is ready — give the user apk.download_url to open in the phone browser."
     else:
@@ -3408,7 +3551,7 @@ def run_dev_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "build_project":
             return _tool_build_project(args.get("name"))
         if name == "get_project_build":
-            return _tool_get_project_build(args.get("name"))
+            return _tool_get_project_build(args.get("name"), args.get("wait_seconds", 120))
         if name == "deploy_web_project":
             return _tool_deploy_web_project(args.get("name"))
         if name == "stop_web_project":
@@ -3552,8 +3695,11 @@ DEV_TOOLS: List[Dict[str, Any]] = [
     ),
     _fn_tool(
         "get_project_build",
-        "Check a custom Android project's VM build state and latest release APK. Returns build.stage/running/error/log_tail and apk.download_url when ready.",
-        {"name": {"type": "string", "description": "Custom Android project name."}},
+        "Wait for and check a custom Android project's VM build result. Blocks up to wait_seconds (default 120) for a running build to finish, then returns build.ok/stage/error/compile_errors/log_tail and apk.download_url when ready. Call once after build_project; if the build failed, fix the code and call build_project then get_project_build again.",
+        {
+            "name": {"type": "string", "description": "Custom Android project name."},
+            "wait_seconds": {"type": "integer", "description": "How long to wait for the build to finish, 0-180 seconds (default 120)."},
+        },
         ["name"],
     ),
     _fn_tool(
@@ -3894,12 +4040,12 @@ def run_dev_agent(
             break
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
         for tc in tool_calls:
-            if tool_call_count >= 24:
+            if tool_call_count >= 36:
                 # Every tool_call needs a matching tool message or the next model call is rejected.
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": json.dumps({"ok": False, "error": "Tool call limit (24) reached for this request. Ask the user to say 'continue' to keep going."}),
+                    "content": json.dumps({"ok": False, "error": "Tool call limit (36) reached for this request. Ask the user to say 'continue' to keep going."}),
                 })
                 continue
             tool_call_count += 1
