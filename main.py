@@ -81,7 +81,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.9"
+HUB_VERSION = "3.10"
 
 # GCP project defaults (the VM runs with a service account that has
 # roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
@@ -401,13 +401,188 @@ def apply_effort(payload: Dict[str, Any], effort: Optional[str]) -> Dict[str, An
     """Attach a reasoning-effort hint to the payload for providers that support it.
 
     NVIDIA Build and OpenRouter both accept `reasoning_effort` (none/low/medium/high).
-    Other providers ignore unknown fields gracefully.
+    "none" must be sent explicitly: reasoning models otherwise default to thinking,
+    which burns the output budget and makes long generations time out.
     """
-    if effort and effort != "none":
+    if effort:
         p = dict(payload)
         p["reasoning_effort"] = effort
         return p
     return payload
+
+
+def chat_provider_spec(model: str) -> Tuple[str, str, Dict[str, str], str]:
+    """Resolve a model id to (label, url, headers, upstream_model) for streaming."""
+    m = (model or "").strip()
+    if m.startswith("pollinations/"):
+        headers = {"Accept": "text/event-stream"}
+        if POLLINATIONS_API_KEY:
+            headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
+        return "Pollinations", POLLINATIONS_TEXT_URL, headers, "openai-fast"
+    if m.startswith("openrouter/"):
+        if not OPENROUTER_API_KEY:
+            raise HTTPException(
+                status_code=400,
+                detail="OpenRouter API key is not configured. Create a free key at openrouter.ai/keys and add it in Settings.",
+            )
+        headers = {
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "HTTP-Referer": "https://github.com/KohirLyakajiNikhil/zero-pc-hub",
+            "X-Title": "Zero-PC Hub",
+            "Accept": "text/event-stream",
+        }
+        return "OpenRouter", f"{OPENROUTER_BASE}/chat/completions", headers, m.split("/", 1)[1]
+    if m.startswith("gemini/"):
+        if not GEMINI_API_KEY:
+            raise HTTPException(
+                status_code=400,
+                detail="Google Gemini API key is not configured. Get a free key at aistudio.google.com/apikey and add it in Settings.",
+            )
+        return "Gemini", f"{GEMINI_BASE}/chat/completions", {"Authorization": f"Bearer {GEMINI_API_KEY}", "Accept": "text/event-stream"}, m.split("/", 1)[1]
+    if m.startswith("groq/"):
+        if not GROQ_API_KEY:
+            raise HTTPException(
+                status_code=400,
+                detail="Groq API key is not configured. Create a free key at console.groq.com/keys and add it in Settings.",
+            )
+        return "Groq", f"{GROQ_BASE}/chat/completions", {"Authorization": f"Bearer {GROQ_API_KEY}", "Accept": "text/event-stream"}, m.split("/", 1)[1]
+    if m.startswith("kilo/"):
+        headers = {"Accept": "text/event-stream"}
+        if KILO_API_KEY:
+            headers["Authorization"] = f"Bearer {KILO_API_KEY}"
+        return "Kilo Gateway", f"{KILO_BASE}/chat/completions", headers, m.split("/", 1)[1]
+    if m.startswith("freeai/"):
+        return "Free.ai", f"{FREEAI_BASE}/chat/completions", {"Accept": "text/event-stream"}, m.split("/", 1)[1]
+    if not NVIDIA_API_KEY:
+        raise HTTPException(status_code=400, detail="NVIDIA API key is not configured on the server. Open Settings and add it.")
+    return "NVIDIA", f"{NVIDIA_BASE}/chat/completions", {"Authorization": f"Bearer {NVIDIA_API_KEY}", "Accept": "text/event-stream"}, m
+
+
+def post_llm_stream(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    label: str,
+    idle_timeout: float = 75,
+    total_timeout: float = 220,
+) -> Dict[str, Any]:
+    """Stream an OpenAI-compatible chat completion and assemble a normal response.
+
+    Streaming keeps the connection alive while the model writes instead of waiting
+    for the entire document before bytes start flowing. If the overall deadline is
+    reached after some text arrived, the partial text is returned with
+    finish_reason="length" so the caller can auto-continue from where it stopped.
+    """
+    started = time.time()
+    try:
+        resp = http().post(url, headers=headers, json=payload, stream=True, timeout=(15, idle_timeout))
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=504, detail=f"{label} API timed out before responding. Try again or pick a faster model.")
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"{label} API request failed: {exc}")
+
+    content_parts: List[str] = []
+    reasoning_parts: List[str] = []
+    finish_reason: Optional[str] = None
+    used_model = str(payload.get("model") or "")
+    usage: Optional[Dict[str, Any]] = None
+    try:
+        if resp.status_code != 200:
+            detail = error_text(resp)
+            code = resp.status_code if 400 <= resp.status_code < 500 else 502
+            raise HTTPException(status_code=code, detail=f"{label}: {detail}")
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "text/event-stream" not in ctype:
+            # Some gateways ignore stream=True and return one JSON document.
+            try:
+                data = resp.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail=f"Invalid JSON from {label} API")
+            if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+                raise HTTPException(status_code=502, detail=f"Unexpected response from {label} API")
+            return data
+        try:
+            for raw in resp.iter_lines(decode_unicode=True):
+                if time.time() - started > total_timeout:
+                    finish_reason = finish_reason or "length"
+                    break
+                if raw is None:
+                    continue
+                line = raw.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                if line == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("model"):
+                    used_model = str(chunk["model"])
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                for choice in (chunk.get("choices") or []):
+                    if not isinstance(choice, dict):
+                        continue
+                    if choice.get("finish_reason"):
+                        finish_reason = str(choice["finish_reason"])
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    if not isinstance(delta, dict):
+                        continue
+                    text = _content_text(delta.get("content"))
+                    if text:
+                        content_parts.append(text)
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if reasoning:
+                        reasoning_parts.append(reasoning if isinstance(reasoning, str) else str(reasoning))
+                if time.time() - started > total_timeout:
+                    finish_reason = finish_reason or "length"
+                    break
+        except requests.exceptions.Timeout:
+            if not content_parts and not reasoning_parts:
+                raise HTTPException(status_code=504, detail=f"{label} API timed out before responding. Try again or pick a faster model.")
+            finish_reason = finish_reason or "length"
+        except requests.exceptions.RequestException as exc:
+            if not content_parts and not reasoning_parts:
+                raise HTTPException(status_code=502, detail=f"{label} API stream failed: {exc}")
+            finish_reason = finish_reason or "length"
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    if not finish_reason and content_parts:
+        # The stream ended without an explicit finish marker; let the caller
+        # validate the document and continue if it was cut off.
+        finish_reason = "length"
+    message: Dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if reasoning_parts:
+        message["reasoning_content"] = "".join(reasoning_parts)
+    out: Dict[str, Any] = {
+        "model": used_model,
+        "choices": [{"message": message, "finish_reason": finish_reason}],
+    }
+    if usage:
+        out["usage"] = usage
+    return out
+
+
+def dispatch_chat_stream(
+    payload: Dict[str, Any],
+    model: str,
+    idle_timeout: float = 75,
+    total_timeout: float = 220,
+) -> Dict[str, Any]:
+    label, url, headers, upstream_model = chat_provider_spec(model)
+    p = dict(payload)
+    p["model"] = upstream_model
+    p["stream"] = True
+    return post_llm_stream(url, p, headers, label, idle_timeout=idle_timeout, total_timeout=total_timeout)
 
 
 def trigger_workflow(repo: str, workflow: str) -> Dict[str, Any]:
@@ -4294,6 +4469,26 @@ WEBSITE_SYSTEM_PROMPT = (
 )
 
 
+WEBSITE_GENERATION_TIME_BUDGET = 360  # seconds across all attempts for one request
+WEBSITE_STREAM_IDLE_TIMEOUT = 75      # seconds of silence before a stream is considered stalled
+WEBSITE_CALL_TIME_BUDGET = 220        # seconds for a single model call
+
+
+def website_effective_effort(model: str, requested: Optional[str]) -> Optional[str]:
+    """Reasoning hurts website code generation: it burns output tokens and delays
+    the first byte. NVIDIA and OpenRouter reasoning models accept an explicit
+    "none" to skip it; other providers do not receive the field."""
+    m = (model or "").strip()
+    supports_effort = m.startswith("openrouter/") or not any(
+        m.startswith(prefix) for prefix in ("pollinations/", "gemini/", "groq/", "kilo/", "freeai/")
+    )
+    if supports_effort:
+        return "none"
+    if requested and requested != "none":
+        return requested
+    return None
+
+
 @app.post("/api/website/generate")
 def website_generate(req: WebsiteGenerateRequest):
     prompt = (req.prompt or "").strip()
@@ -4303,6 +4498,7 @@ def website_generate(req: WebsiteGenerateRequest):
     model = req.model or catalog["default"] or DEFAULT_MODEL
     budget = max(2048, min(int(req.max_tokens or 8192), 16384))
     current_html = (req.current_html or "").strip()
+    effort = website_effective_effort(model, req.effort)
 
     messages: List[Dict[str, str]] = [{"role": "system", "content": WEBSITE_SYSTEM_PROMPT}]
     if current_html:
@@ -4323,15 +4519,42 @@ def website_generate(req: WebsiteGenerateRequest):
     budget_retries = 0
     reasoning_parts: List[str] = []
     attempt = 0
+    started = time.time()
+    log.info(
+        "website generate start model=%s budget=%d current_html=%d history=%d effort=%s",
+        model, budget, len(current_html), len(req.history or []), effort or "default",
+    )
     while attempt < 3:
+        elapsed = time.time() - started
+        remaining = WEBSITE_GENERATION_TIME_BUDGET - elapsed
+        if remaining <= 15:
+            log.warning("website generate time budget reached after %.1fs (html=%d chars)", elapsed, len(html))
+            break
         attempt += 1
-        data = dispatch_chat(apply_effort({
+        call_budget = max(20.0, min(float(WEBSITE_CALL_TIME_BUDGET), remaining))
+        payload = apply_effort({
             "model": model,
             "messages": messages,
             "temperature": 0.4,
             "max_tokens": budget,
             "stream": False,
-        }, req.effort), model, timeout=170)
+        }, effort)
+        try:
+            data = dispatch_chat_stream(
+                payload,
+                model,
+                idle_timeout=min(float(WEBSITE_STREAM_IDLE_TIMEOUT), call_budget),
+                total_timeout=call_budget,
+            )
+        except HTTPException as exc:
+            # A stalled stream before any text arrived is usually transient; retry
+            # once while there is still enough of the request budget left.
+            left = WEBSITE_GENERATION_TIME_BUDGET - (time.time() - started)
+            if exc.status_code == 504 and not html.strip() and attempt < 2 and left > 90:
+                log.warning("website generate attempt %d timed out before text; retrying (%s)", attempt, str(exc.detail)[:140])
+                continue
+            log.warning("website generate failed model=%s after %.1fs: %s", model, time.time() - started, str(exc.detail)[:200])
+            raise
         used_model = data.get("model") or used_model
         ex = extract_assistant(data)
         finish_reason = ex.get("finish_reason") or ""
@@ -4360,7 +4583,7 @@ def website_generate(req: WebsiteGenerateRequest):
             budget_retries += 1
             messages.append({"role": "user", "content": "Return the complete HTML page only, starting with <!DOCTYPE html> and ending with </html>."})
             continue
-        if attempt >= 3:
+        if attempt >= 3 or (WEBSITE_GENERATION_TIME_BUDGET - (time.time() - started)) <= 20:
             break
         if html.strip() and (finish_reason == "length" or "</html>" not in html.lower()):
             continuations += 1
@@ -4382,11 +4605,16 @@ def website_generate(req: WebsiteGenerateRequest):
         if finish_reason == "length":
             detail += " It hit the token limit"
             if reasoning_parts:
-                detail += " (reasoning used part of the budget — try a non-reasoning model)"
+                detail += " (reasoning used part of the budget - try a non-reasoning model)"
             detail += ". Try again or pick a fast free model like kilo/upstage/solar-mini-4-5-free or freeai/mistral."
         elif not html.strip() and reasoning_parts:
-            detail += " It only produced reasoning and no final HTML — pick a non-reasoning model."
+            detail += " It only produced reasoning and no final HTML - pick a non-reasoning model."
+        log.warning("website generate incomplete model=%s in %.1fs: %s", model, time.time() - started, detail[:220])
         raise HTTPException(status_code=502, detail=detail)
+    log.info(
+        "website generate done model=%s attempts=%d continuations=%d chars=%d in %.1fs",
+        used_model, attempt, continuations, len(html), time.time() - started,
+    )
     return {
         "ok": True,
         "html": html,
