@@ -81,7 +81,7 @@ DEV_REPOS = [
     for r in os.getenv("DEV_REPOS", f"{GITHUB_REPO_APP},{GITHUB_REPO_CONTROLLER}").split(",")
     if r.strip()
 ]
-HUB_VERSION = "3.6"
+HUB_VERSION = "3.7"
 
 # GCP project defaults (the VM runs with a service account that has
 # roles/compute.instanceAdmin.v1 and the cloud-platform access scope).
@@ -1030,6 +1030,10 @@ class ChatRequest(BaseModel):
     effort: Optional[str] = None
 
 
+class ChatJobMessageRequest(BaseModel):
+    content: str
+
+
 class WebsiteGenerateRequest(BaseModel):
     prompt: str
     model: Optional[str] = None
@@ -1269,6 +1273,239 @@ def legacy_ai_chat_get(model: str = "qwen/qwen4-35b-a3b", message: str = "Hello"
     }, model)
     extracted = extract_assistant(data)
     return {"ok": True, "model": data.get("model", model), **extracted, "usage": data.get("usage")}
+
+
+# ----------------------------------------------------------------------------
+# Async chat jobs (non-blocking agent runs with live progress + follow-ups)
+# ----------------------------------------------------------------------------
+
+_AGENT_JOBS: Dict[str, Dict[str, Any]] = {}
+_AGENT_JOBS_LOCK = threading.RLock()
+_AGENT_JOB_MAX = 40
+_AGENT_JOB_TTL_SECONDS = 7200
+
+
+def _prune_agent_jobs_locked() -> None:
+    now = time.time()
+    finished = sorted(
+        (float(j.get("finished_ts") or 0), jid)
+        for jid, j in _AGENT_JOBS.items()
+        if j.get("status") in ("done", "error")
+    )
+    for ts, jid in finished:
+        if now - ts > _AGENT_JOB_TTL_SECONDS or len(_AGENT_JOBS) > _AGENT_JOB_MAX:
+            _AGENT_JOBS.pop(jid, None)
+    while len(_AGENT_JOBS) > _AGENT_JOB_MAX:
+        oldest = min(_AGENT_JOBS.values(), key=lambda j: float(j.get("created_ts") or 0))
+        _AGENT_JOBS.pop(oldest.get("id"), None)
+
+
+def _agent_job_public(job: Dict[str, Any]) -> Dict[str, Any]:
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    return {
+        "ok": True,
+        "job_id": job.get("id") or "",
+        "status": job.get("status") or "queued",
+        "agent": bool(job.get("agent", True)),
+        "model": result.get("model") or job.get("model") or "",
+        "created_at": job.get("created_at") or "",
+        "updated_at": job.get("updated_at") or "",
+        "started_at": job.get("started_at") or "",
+        "finished_at": job.get("finished_at") or "",
+        "content": result.get("content") if result else "",
+        "reasoning": result.get("reasoning") if result else "",
+        "finish_reason": result.get("finish_reason") if result else "",
+        "usage": result.get("usage") if result else None,
+        "steps": [dict(s) for s in (job.get("steps") or [])],
+        "pending_instructions": len(job.get("inbox") or []),
+        "error": job.get("error") or "",
+        "result": result or None,
+    }
+
+
+def _agent_job_worker(
+    job_id: str,
+    model: str,
+    history: List[Dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    effort: Optional[str],
+    agent: bool,
+) -> None:
+    started = time.time()
+    with _AGENT_JOBS_LOCK:
+        job = _AGENT_JOBS.get(job_id)
+        if not job:
+            return
+        job["status"] = "running"
+        job["started_at"] = _now_iso()
+        job["updated_at"] = job["started_at"]
+
+    def on_step(step: Dict[str, Any]) -> None:
+        with _AGENT_JOBS_LOCK:
+            j = _AGENT_JOBS.get(job_id)
+            if j is not None:
+                j.setdefault("steps", []).append(dict(step))
+                j["updated_at"] = _now_iso()
+
+    def drain_inbox() -> List[str]:
+        with _AGENT_JOBS_LOCK:
+            j = _AGENT_JOBS.get(job_id)
+            if j is None:
+                return []
+            items = [str(x.get("content") or "") for x in (j.get("inbox") or []) if str(x.get("content") or "").strip()]
+            if j.get("inbox"):
+                j["inbox"] = []
+                j["updated_at"] = _now_iso()
+            return items
+
+    def finish_ok(result: Dict[str, Any]) -> None:
+        with _AGENT_JOBS_LOCK:
+            j = _AGENT_JOBS.get(job_id)
+            if j is not None:
+                j["status"] = "done"
+                j["result"] = result
+                j["model"] = result.get("model") or model
+                j["steps"] = result.get("steps") or j.get("steps") or []
+                j["finished_at"] = _now_iso()
+                j["finished_ts"] = time.time()
+                j["updated_at"] = j["finished_at"]
+
+    def finish_error(message: str, http_status: int = 0) -> None:
+        with _AGENT_JOBS_LOCK:
+            j = _AGENT_JOBS.get(job_id)
+            if j is not None:
+                j["status"] = "error"
+                j["error"] = message[:4000]
+                j["http_status"] = http_status
+                j["finished_at"] = _now_iso()
+                j["finished_ts"] = time.time()
+                j["updated_at"] = j["finished_at"]
+
+    try:
+        if not agent:
+            payload = {
+                "model": model,
+                "messages": history,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
+            }
+            data = dispatch_chat(apply_effort(payload, effort), model, timeout=240)
+            extracted = extract_assistant(data)
+            finish_ok({
+                "ok": True, "agent": False, "model": data.get("model") or model,
+                "content": extracted["content"], "reasoning": extracted["reasoning"],
+                "finish_reason": extracted["finish_reason"], "usage": data.get("usage"), "steps": [],
+            })
+            log.info("chat job %s model=%s ok in %.1fs", job_id, model, time.time() - started)
+            return
+
+        base_history = list(history)
+        result: Dict[str, Any] = {}
+        for _round in range(5):
+            result = run_dev_agent(
+                model, base_history, temperature, max_tokens, effort=effort,
+                job_hooks={"on_step": on_step, "drain_inbox": drain_inbox},
+            )
+            with _AGENT_JOBS_LOCK:
+                j = _AGENT_JOBS.get(job_id)
+                if j is None:
+                    return
+                leftover = [str(x.get("content") or "").strip() for x in (j.get("inbox") or []) if str(x.get("content") or "").strip()]
+                if leftover:
+                    j["inbox"] = []
+                    j["updated_at"] = _now_iso()
+                else:
+                    accumulated = list(j.get("steps") or [])
+                    if accumulated:
+                        result["steps"] = accumulated
+                    j["status"] = "done"
+                    j["result"] = result
+                    j["model"] = result.get("model") or model
+                    j["steps"] = result.get("steps") or []
+                    j["finished_at"] = _now_iso()
+                    j["finished_ts"] = time.time()
+                    j["updated_at"] = j["finished_at"]
+                    log.info(
+                        "agent job %s model=%s ok in %.1fs (%d tool steps)",
+                        job_id, model, time.time() - started, len(j.get("steps") or []),
+                    )
+                    return
+            # A follow-up instruction arrived just as the agent finished: run another
+            # round with the previous answer + the new instruction in context.
+            answer = str(result.get("content") or "")
+            base_history = base_history + ([{"role": "assistant", "content": answer}] if answer.strip() else [])
+            base_history += [{"role": "user", "content": _FOLLOWUP_PREFIX + m} for m in leftover]
+        finish_ok(result)
+        log.info("agent job %s model=%s ok in %.1fs (follow-up rounds exhausted)", job_id, model, time.time() - started)
+    except HTTPException as exc:
+        detail = _redact_secrets(str(exc.detail or "Agent request failed"))
+        finish_error(detail, http_status=int(exc.status_code or 0))
+        log.warning("agent job %s model=%s failed in %.1fs: HTTP %s %s", job_id, model, time.time() - started, exc.status_code, detail[:240])
+    except Exception as exc:
+        detail = _redact_secrets(f"{type(exc).__name__}: {exc}")
+        finish_error(detail)
+        log.warning("agent job %s model=%s failed in %.1fs: %s", job_id, model, time.time() - started, detail[:300])
+
+
+@app.post("/api/chat/jobs")
+def api_chat_job_start(req: ChatRequest):
+    catalog = fetch_catalog()
+    model = req.model or catalog["default"] or DEFAULT_MODEL
+    history = [m.model_dump() for m in req.messages if (m.role or "") in ("user", "assistant")]
+    if not any(m.get("role") == "user" and str(m.get("content") or "").strip() for m in history):
+        raise HTTPException(status_code=400, detail="No messages provided")
+    job_id = uuid.uuid4().hex[:16]
+    created = _now_iso()
+    job = {
+        "id": job_id, "status": "queued", "agent": bool(req.agent), "model": model,
+        "created_at": created, "created_ts": time.time(), "updated_at": created,
+        "started_at": "", "finished_at": "", "finished_ts": 0.0,
+        "steps": [], "inbox": [], "result": None, "error": "", "http_status": 0,
+    }
+    with _AGENT_JOBS_LOCK:
+        _AGENT_JOBS[job_id] = job
+        _prune_agent_jobs_locked()
+        pub = _agent_job_public(job)
+    t = threading.Thread(
+        target=_agent_job_worker,
+        args=(job_id, model, history, req.temperature, req.max_tokens, req.effort, bool(req.agent)),
+        name=f"chat-job-{job_id}", daemon=True,
+    )
+    t.start()
+    log.info("agent job %s queued model=%s agent=%s (%d messages)", job_id, model, bool(req.agent), len(history))
+    return pub
+
+
+@app.get("/api/chat/jobs/{job_id}")
+def api_chat_job_status(job_id: str):
+    with _AGENT_JOBS_LOCK:
+        job = _AGENT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Chat job not found (it may have expired or the hub restarted).")
+        return _agent_job_public(job)
+
+
+@app.post("/api/chat/jobs/{job_id}/messages")
+def api_chat_job_message(job_id: str, req: ChatJobMessageRequest):
+    content = str(req.content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="Message content is required")
+    with _AGENT_JOBS_LOCK:
+        job = _AGENT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Chat job not found (it may have expired or the hub restarted).")
+        status = job.get("status") or "queued"
+        if status in ("queued", "running"):
+            job.setdefault("inbox", []).append({"content": content[:4000], "at": _now_iso()})
+            job["updated_at"] = _now_iso()
+            log.info("agent job %s received follow-up instruction (%d chars)", job_id, len(content))
+            return {
+                "ok": True, "job_id": job_id, "delivered": True,
+                "status": status, "pending_instructions": len(job.get("inbox") or []),
+            }
+        return {"ok": True, "job_id": job_id, "delivered": False, "status": status}
 
 
 # ----------------------------------------------------------------------------
@@ -2463,12 +2700,20 @@ def dev_system_prompt() -> str:
         "(http://" + TAILSCALE_IP + ":<port>/). stop_web_project(name) stops it.\n"
         "- Edits to custom projects: read_file(repo='<name>', path) then write_files(repo='<name>', message, files), then build_project or deploy_web_project again. "
         "Bump versionCode and versionName in app/build.gradle.kts when releasing Android updates; add release notes if useful. "
-        "For Android always rebuild via build_project. For web, keep `node server.js` as the entrypoint and listen on process.env.HOST/PORT (the template already does).\n\n"
+        "For Android always rebuild via build_project. For web, keep `node server.js` as the entrypoint and listen on process.env.HOST/PORT (the template already does).\n"
+        "The Android template's MainActivity.kt starts with wildcard Compose imports (androidx.compose.foundation.*, foundation.layout.*, foundation.lazy.*, "
+        "material3.*, runtime.*, ui.*, etc.) — always keep those import lines when rewriting the file, and add an import if you use anything else.\n\n"
+        "GITHUB REPOS & DELETION:\n"
+        "- list_repos: lists every GitHub repository under the user's account (built-in repos, custom projects, and any other repos) with visibility, URL and whether it can be deleted.\n"
+        "- delete_project(name): PERMANENTLY deletes a named non-built-in GitHub repository/project (GitHub repo + hub registry entry + VM workspace + release keystore + web service). "
+        "Call it ONLY when the user explicitly asks to delete/remove that specific repo or project. Built-in repos (zero-pc-app, zero-pc-hub, web-dashboard, target-android-app) are protected and cannot be deleted. "
+        "If the user gave an approximate name, call list_repos first to find the exact repo name, then delete_project. Never delete anything the user did not name. "
+        "After deletion, reply with exactly what was removed.\n\n"
         "GCP RESOURCES: gcp_list_instances and gcp_instance_action(name, action=start|stop|reset|suspend|resume) manage Compute Engine VMs in the project "
         f"({GCP_PROJECT_DEFAULT}, default zone {GCP_ZONE_DEFAULT}). The hub's own VM {GCP_INSTANCE_DEFAULT} cannot be stopped/reset from here. "
         "The user can also do all of this from the app's Cloud tab.\n\n"
         "TOOLS SUMMARY: get_vm_status, tailscale_status, run_vm_command, list_files, read_file, list_commits, write_files, delete_file, trigger_workflow, "
-        "get_build_status, list_projects, create_project, build_project, get_project_build, deploy_web_project, stop_web_project, gcp_list_instances, gcp_instance_action.\n\n"
+        "get_build_status, list_repos, list_projects, create_project, delete_project, build_project, get_project_build, deploy_web_project, stop_web_project, gcp_list_instances, gcp_instance_action.\n\n"
         "HOW TO HANDLE TYPICAL REQUESTS:\n"
         "- IMPORTANT: when the user asks you to create/make/build a NEW app, project or website, call create_project as your FIRST action. "
         "Do not ask clarifying questions: derive a lowercase slug from the name, pick a sensible title/description, and choose android or web. "
@@ -2480,7 +2725,11 @@ def dev_system_prompt() -> str:
         "- 'Create a fullstack web app <idea> and deploy it': create_project(type='web', ...), optionally customize server.js/public files via write_files, "
         "deploy_web_project(name), then give the user the live URL (http://" + TAILSCALE_IP + ":<port>/) and mention it is managed from the Build tab.\n"
         "- 'Build/change PoojaMic or Zero-PC Controller': read files, write_files, the push triggers CI automatically; use trigger_workflow if needed, then get_build_status.\n"
-        "- 'Manage the VM / install something / check disk or services': run_vm_command or get_vm_status.\n\n"
+        "- 'Manage the VM / install something / check disk or services': run_vm_command or get_vm_status.\n"
+        "- 'List my git repos/repositories': call list_repos and give the user a concise list with names and what each is.\n"
+        "- 'Delete repo/project <name>': call delete_project(name=<exact name>). Do not ask for confirmation if the user already named the repo; the tool protects built-in repos.\n"
+        "- The user can send additional messages while you are still working. Each one arrives as a user message marked 'FOLLOW-UP INSTRUCTION FROM USER'. "
+        "Treat it as an update to the current task: adapt your plan, apply it before finishing, and mention in your final answer how you handled it.\n\n"
         "BUILD ERROR FIXING:\n"
         "When get_project_build returns ok=false with an error/log_tail (e.g. a Kotlin compile error):\n"
         "1) Read the error from the build result carefully — it names the file and line.\n"
@@ -2975,6 +3224,151 @@ def _tool_stop_web_project(name: Any) -> Dict[str, Any]:
     return _stop_web_project(str(name or "").strip())
 
 
+def _tool_list_repos() -> Dict[str, Any]:
+    """List every GitHub repository owned by the configured account, annotated with hub project info."""
+    if not GITHUB_TOKEN:
+        raise ValueError("GitHub token is not configured on the hub")
+    repos: List[Dict[str, Any]] = []
+    seen = set()
+    for page in range(1, 4):
+        r = github_request(
+            "GET",
+            _github_api(f"/user/repos?affiliation=owner&visibility=all&sort=updated&per_page=100&page={page}"),
+            timeout=25,
+        )
+        if r.status_code != 200:
+            raise ValueError(f"GitHub repo list failed HTTP {r.status_code}: {github_error_detail(r)}")
+        batch = r.json() or []
+        if not isinstance(batch, list) or not batch:
+            break
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if not name or name in seen:
+                continue
+            owner = item.get("owner") if isinstance(item.get("owner"), dict) else {}
+            if owner.get("login") and str(owner.get("login")).lower() != GITHUB_OWNER.lower():
+                continue
+            seen.add(name)
+            repos.append({
+                "name": name,
+                "full_name": item.get("full_name") or f"{GITHUB_OWNER}/{name}",
+                "private": bool(item.get("private")),
+                "description": item.get("description") or "",
+                "html_url": item.get("html_url") or f"https://github.com/{GITHUB_OWNER}/{name}",
+                "default_branch": item.get("default_branch") or "main",
+                "updated_at": item.get("updated_at") or "",
+                "pushed_at": item.get("pushed_at") or "",
+                "archived": bool(item.get("archived")),
+                "fork": bool(item.get("fork")),
+            })
+        if len(batch) < 100:
+            break
+    with _projects_lock:
+        projects = _load_projects()
+    for repo in repos:
+        name = repo["name"]
+        repo["builtin"] = name in _RESERVED_SLUGS
+        repo["can_delete"] = name not in _RESERVED_SLUGS
+        proj = projects.get(name)
+        if proj:
+            repo["custom_project"] = True
+            repo["project_type"] = proj.get("type") or ""
+        else:
+            repo["custom_project"] = False
+    return {"ok": True, "owner": GITHUB_OWNER, "count": len(repos), "repos": repos}
+
+
+_DELETE_REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$", re.IGNORECASE)
+
+
+def _tool_delete_project(name: Any) -> Dict[str, Any]:
+    """Permanently delete a custom repo/project: GitHub repo, hub registry, workspace, keystore, web service."""
+    if not GITHUB_TOKEN:
+        raise ValueError("GitHub token is not configured on the hub")
+    raw = str(name or "").strip()
+    slug = raw.lower()
+    if "/" in slug:
+        slug = slug.split("/", 1)[1]
+    if not slug or not _DELETE_REPO_NAME_RE.match(slug):
+        raise ValueError(f"Invalid repo/project name '{raw}'")
+    if slug in _RESERVED_SLUGS or slug in BUILTIN_REPOS:
+        raise ValueError(
+            f"'{slug}' is a built-in Zero-PC repo and is protected from deletion. "
+            "Only custom projects or other non-built-in repos can be deleted."
+        )
+    with _builds_lock:
+        cur = _BUILDS.get(slug)
+        if cur and cur.get("running"):
+            raise ValueError(f"A build is currently running for '{slug}'. Wait for it to finish, then delete again.")
+    with _projects_lock:
+        projects = _load_projects()
+        entry = dict(projects.get(slug) or {})
+    removed: List[str] = []
+    warnings: List[str] = []
+
+    # 1) Stop and remove a web project's systemd service first so the port is freed.
+    if entry.get("type") == "web":
+        service = shlex.quote(str(entry.get("service") or f"zeropc-web-{slug}"))
+        res = _vm_run(
+            f"sudo -n systemctl disable --now {service} >/dev/null 2>&1; "
+            f"sudo -n rm -f /etc/systemd/system/{service}.service; sudo -n systemctl daemon-reload",
+            timeout=40,
+        )
+        if res.get("ok"):
+            removed.append(f"web service {entry.get('service') or f'zeropc-web-{slug}'} removed")
+        else:
+            warnings.append("web service cleanup: " + str(res.get("output") or "")[-200:])
+
+    # 2) Delete the GitHub repository.
+    dr = github_request("DELETE", _github_api(f"/repos/{GITHUB_OWNER}/{slug}"), timeout=30)
+    if dr.status_code == 204:
+        removed.append(f"GitHub repo {GITHUB_OWNER}/{slug} deleted")
+    elif dr.status_code == 404:
+        removed.append(f"GitHub repo {GITHUB_OWNER}/{slug} was already absent")
+    else:
+        detail = github_error_detail(dr)
+        if dr.status_code == 403:
+            detail += " (the GitHub token needs the delete_repo scope to delete repositories)"
+        raise ValueError(f"GitHub repo delete failed HTTP {dr.status_code}: {detail}")
+
+    # 3) Remove the hub registry entry.
+    with _projects_lock:
+        projects = _load_projects()
+        if slug in projects:
+            projects.pop(slug, None)
+            _save_projects(projects)
+            removed.append("project registry entry removed")
+
+    # 4) Remove keystore files (outside git) and the VM workspace.
+    for f in (KEYSTORE_DIR / f"{slug}.jks", KEYSTORE_DIR / f"{slug}.env"):
+        try:
+            if f.exists():
+                f.unlink()
+                removed.append(f"keystore file {f.name} deleted")
+        except Exception as exc:
+            warnings.append(f"could not remove {f.name}: {exc}")
+    workdir = PROJECTS_DIR / slug
+    try:
+        if workdir.exists():
+            shutil.rmtree(workdir)
+            removed.append(f"project workspace {workdir.name} deleted")
+    except Exception as exc:
+        warnings.append(f"could not remove workspace: {exc}")
+    with _builds_lock:
+        _BUILDS.pop(slug, None)
+    invalidate_status_cache()
+    return {
+        "ok": True,
+        "name": slug,
+        "deleted": removed,
+        "warnings": warnings,
+        "repo_url": f"https://github.com/{GITHUB_OWNER}/{slug}",
+        "message": f"Deleted '{slug}' ({', '.join(removed) if removed else 'nothing to remove'}).",
+    }
+
+
 def _tool_gcp_list_instances() -> Dict[str, Any]:
     try:
         instances = _gcp_instances()
@@ -3024,6 +3418,10 @@ def run_dev_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             return _tool_deploy_web_project(args.get("name"))
         if name == "stop_web_project":
             return _tool_stop_web_project(args.get("name"))
+        if name == "list_repos":
+            return _tool_list_repos()
+        if name == "delete_project":
+            return _tool_delete_project(args.get("name"))
         if name == "gcp_list_instances":
             return _tool_gcp_list_instances()
         if name == "gcp_instance_action":
@@ -3176,6 +3574,17 @@ DEV_TOOLS: List[Dict[str, Any]] = [
         ["name"],
     ),
     _fn_tool(
+        "list_repos",
+        "List every GitHub repository under the user's account (name, visibility, description, URL, last push, whether it is a built-in Zero-PC repo, a custom hub project, and whether it can be deleted).",
+        {},
+    ),
+    _fn_tool(
+        "delete_project",
+        "PERMANENTLY delete a custom project or other non-built-in GitHub repository: deletes the GitHub repo, its hub project entry, its VM workspace, its release keystore and stops/removes its web systemd service. Built-in Zero-PC repos (zero-pc-app, zero-pc-hub, web-dashboard, target-android-app) are protected. Only call this when the user explicitly asks to delete that specific repo/project.",
+        {"name": {"type": "string", "description": "Exact repo/project name to delete, e.g. 'test-app'."}},
+        ["name"],
+    ),
+    _fn_tool(
         "gcp_list_instances",
         "List Compute Engine VM instances in the GCP project (name, zone, status, machine type, internal/external IPs, whether it hosts this hub).",
         {},
@@ -3302,6 +3711,12 @@ def _summarize_tool_result(tool: str, result: Any) -> str:
         return f"{result.get('name')}: {result.get('url')} · service={result.get('active')} · HTTP {result.get('http_status')}"
     if tool == "stop_web_project":
         return f"{result.get('name')}: stopped ({result.get('active')})"
+    if tool == "list_repos":
+        repos = result.get("repos") or []
+        names = ", ".join(f"{r.get('name')}{'*' if r.get('builtin') else ''}" for r in repos[:40])
+        return f"{result.get('owner')}: {len(repos)} repo(s): {names}"
+    if tool == "delete_project":
+        return f"deleted {result.get('name')}: {', '.join(result.get('deleted') or []) or 'nothing to remove'}"
     if tool == "gcp_list_instances":
         insts = result.get("instances") or []
         return f"{len(insts)} instance(s): " + ", ".join(f"{i.get('name')}={i.get('status')}" for i in insts[:8])
@@ -3340,7 +3755,27 @@ def _looks_like_create_request(history: List[Dict[str, Any]]) -> bool:
     return bool(_CREATE_INTENT_RE.search(blob))
 
 
-def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float = 0.7, max_tokens: int = 2048, effort: Optional[str] = None) -> Dict[str, Any]:
+_FOLLOWUP_PREFIX = "FOLLOW-UP INSTRUCTION FROM USER (sent while you were still working — apply it now and continue the task): "
+
+
+def run_dev_agent(
+    model: str,
+    history: List[Dict[str, Any]],
+    temperature: float = 0.7,
+    max_tokens: int = 2048,
+    effort: Optional[str] = None,
+    job_hooks: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run the tool-using dev agent.
+
+    job_hooks (optional, used by async chat jobs):
+      - on_step(step_dict): called as soon as each tool step completes (live progress).
+      - drain_inbox() -> list[str]: returns extra user instructions sent while the
+        agent was working; they are injected as user messages at step boundaries.
+    """
+    hooks = job_hooks or {}
+    on_step = hooks.get("on_step")
+    drain_inbox = hooks.get("drain_inbox")
     messages: List[Dict[str, Any]] = [{"role": "system", "content": dev_system_prompt()}]
     recent = list(history[-12:])
     while recent and recent[0].get("role") != "user":
@@ -3377,6 +3812,14 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 pass
 
     for step in range(DEV_AGENT_MAX_STEPS + 1):
+        if drain_inbox and step <= DEV_AGENT_MAX_STEPS:
+            try:
+                extra_instructions = drain_inbox() or []
+            except Exception:
+                extra_instructions = []
+            for text in extra_instructions:
+                if str(text or "").strip():
+                    messages.append({"role": "user", "content": _FOLLOWUP_PREFIX + str(text).strip()})
         create_ok = any(s.get("tool") == "create_project" and s.get("ok") for s in steps)
         last_build_failed = any(
             s.get("tool") == "get_project_build" and not s.get("ok")
@@ -3407,7 +3850,7 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
             payload["tools"] = DEV_TOOLS
             payload["tool_choice"] = "auto"
         try:
-            data = dispatch_chat(apply_effort(payload, effort), model, timeout=120)
+            data = dispatch_chat(apply_effort(payload, effort), model, timeout=240)
         except HTTPException as exc:
             if tools_available and not steps and exc.status_code in (400, 404, 422):
                 log.warning("model %s rejected tools (%s); retrying plain", model, str(exc.detail)[:160])
@@ -3440,6 +3883,18 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 messages.append({"role": "system", "content": _CREATE_NUDGE})
                 creation_nudged = True
                 continue
+            # The model was about to finish, but the user may have sent a follow-up
+            # instruction while it was generating. If so, keep going.
+            if drain_inbox and step < DEV_AGENT_MAX_STEPS:
+                try:
+                    late_instructions = [str(t).strip() for t in (drain_inbox() or []) if str(t or "").strip()]
+                except Exception:
+                    late_instructions = []
+                if late_instructions:
+                    messages.append({"role": "assistant", "content": content or "(working)"})
+                    for text in late_instructions:
+                        messages.append({"role": "user", "content": _FOLLOWUP_PREFIX + text})
+                    continue
             final_content = content or ""
             break
         messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
@@ -3469,12 +3924,18 @@ def run_dev_agent(model: str, history: List[Dict[str, Any]], temperature: float 
                 _redact_secrets(_summarize_tool_args(parsed))[:200],
                 _redact_secrets(_summarize_tool_result(name, result))[:260],
             )
-            steps.append({
+            step_record = {
                 "tool": name,
                 "ok": ok,
                 "summary": _summarize_tool_result(name, result),
                 "args": _summarize_tool_args(parsed),
-            })
+            }
+            steps.append(step_record)
+            if on_step:
+                try:
+                    on_step(step_record)
+                except Exception:
+                    pass
             result_text = json.dumps(result, ensure_ascii=False, default=str)
             if len(result_text) > DEV_AGENT_TOOL_RESULT_LIMIT:
                 result_text = result_text[:DEV_AGENT_TOOL_RESULT_LIMIT] + "… (truncated)"
