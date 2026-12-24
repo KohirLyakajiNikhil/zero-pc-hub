@@ -1878,7 +1878,13 @@ def _terminal_run(session_id: Any, command: Any, timeout_seconds: Any = 60) -> D
         raise ValueError("command is too long (max 3000 characters)")
     for pat, reason in _FORBIDDEN_VM_CMDS:
         if pat.search(cmd):
-            return {"ok": False, "session_id": sid, "exit_code": 126, "output": reason, "timed_out": False, "blocked": True}
+            with _TERM_LOCK:
+                _sess = _TERM_SESSIONS.get(sid) or {}
+                _cwd = str(_sess.get("cwd") or Path.home())
+            return {
+                "ok": False, "session_id": sid, "exit_code": 126, "output": reason, "cwd": _cwd,
+                "timed_out": False, "duration_ms": 0, "blocked": True,
+            }
     try:
         timeout = max(3, min(int(timeout_seconds or 60), 300))
     except Exception:
